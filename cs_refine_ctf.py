@@ -144,10 +144,10 @@ def build_parser():
                         help="Maximum principal log stretch in percent relative to isotropy (default 3)")
     parser.add_argument("--defocus-range-A", type=positive, default=400.0, metavar="HALF_WIDTH",
                         help="Search ±HALF_WIDTH Å about each incoming mean defocus (default ±400). "
-                             "This is the starting window when adaptive search is enabled.")
+                             "Adaptive search or robust filament starts can extend this window.")
     parser.add_argument("--defocus-max-range-A", "--adaptive-defocus-max-A", type=positive, metavar="CAP",
                         help="Enable adaptive search out to ±CAP Å where separate training shells support it. "
-                             "Omit this option for a fixed search window.")
+                             "This also caps robust filament starts.")
     parser.add_argument("--defocus-step-A", type=positive, default=50.0, metavar="STEP",
                         help="Coarse mean-defocus step in Å (default 50, limited to the starting half-width)")
     parser.add_argument("--astigmatism-range-A", type=positive, default=250.0, help="Maximum component change (Å)")
@@ -168,6 +168,9 @@ def build_parser():
                         help="XY prior standard deviation of neighboring defocus differences (Å)")
     parser.add_argument("--filament-bend-A", type=positive, default=30.0,
                         help="Allowed midpoint departure from a straight height profile (Å) at the reference span set by --neighbor-distance-A")
+    parser.add_argument("--filament-init", choices=("robust", "standard"), default="robust",
+                        help="With filament or auto, also try a neighbor prediction for suspect segments, "
+                             "even beyond the starting window (robust, default). Standard uses only the input start.")
     parser.add_argument("--neighbor-distance-A", type=positive, default=500.0,
                         help="Maximum XY neighbor distance or along-filament gap, also the filament bend reference span (Å)")
     parser.add_argument("--subparticle-prior-A", type=sibling_prior, default="auto", metavar="auto|off|Å",
@@ -252,6 +255,8 @@ def validate_args(args):
             raise ValueError("The adaptive --defocus-max-range-A must exceed the starting --defocus-range-A")
     if args.spatial_prior != "none" and args.defocus != "particle":
         raise ValueError("a spatial prior requires --defocus particle")
+    if "filament_init" in args.supplied and args.spatial_prior not in {"filament", "auto"}:
+        raise ValueError("--filament-init requires --spatial-prior filament or auto")
     if args.subparticle_prior_A and args.defocus != "particle" and "subparticle_prior_A" in args.supplied:
         raise ValueError("a symmetry-sibling prior requires --defocus particle")
     if args.astigmatism_prior_A == "auto" and args.astigmatism != "particle":
@@ -543,12 +548,12 @@ def guided_fit(args, particles, volume_slots, cs=None):
 
     choose_fit_parameters(args)
     if args.defocus != "fixed":
-        prompt_setting(args, "defocus_range_A", "Maximum defocus change (± Å from input)",
+        prompt_setting(args, "defocus_range_A", "Maximum defocus change in initial search (± Å)",
                        check=lambda value: ("defocus_step_A" not in args.supplied or value >= args.defocus_step_A)
                        and (args.defocus_max_range_A is None or value < args.defocus_max_range_A))
         if "defocus_step_A" not in args.supplied:
             args.defocus_step_A = min(args.defocus_step_A, args.defocus_range_A)
-        prompt_setting(args, "defocus_max_range_A", "Allow larger changes up to (± Å)",
+        prompt_setting(args, "defocus_max_range_A", "Allow larger changes by adaptive search up to (± Å)",
                        blank="off", check=lambda value: value > args.defocus_range_A)
     if "global_anisomag" not in args.supplied and not args.global_anisomag:
         args.global_anisomag = prompt_yes("Refine one anisotropic magnification matrix for all exposure groups?")
@@ -566,6 +571,10 @@ def guided_fit(args, particles, volume_slots, cs=None):
                 spatial.append(("auto", "Use filament traces where available and XY elsewhere"))
         if "spatial_prior" not in args.supplied and len(spatial) > 1:
             args.spatial_prior = choose_option("Spatial prior for particle defocus", spatial, args.spatial_prior)
+        if args.spatial_prior in {"filament", "auto"} and args.filament_init == "robust":
+            limit = (f"capped at ±{args.defocus_max_range_A:g} Å" if args.defocus_max_range_A else "without a hard cap")
+            print(f"Outlying segments can also start at a neighbor prediction, {limit}. "
+                  "Choose standard in advanced spatial settings to disable this.")
         if ("subparticle_prior_A" not in args.supplied and set(SUBPARTICLE_FIELDS) <= fields
                 and _has_guided_siblings(particles)):
             prompt_setting(args, "subparticle_prior_A",
@@ -595,6 +604,10 @@ def guided_fit(args, particles, volume_slots, cs=None):
             if args.spatial_prior in {"xy", "auto"}:
                 prompt_setting(args, "spatial_prior_A", "XY neighbor defocus tolerance in Å")
             if args.spatial_prior in {"filament", "auto"}:
+                if "filament_init" not in args.supplied:
+                    args.filament_init = choose_option("Filament starting defocus", (
+                        ("robust", "Also try a neighbor estimate for outliers"),
+                        ("standard", "Use the incoming estimate only")), args.filament_init)
                 prompt_setting(args, "filament_bend_A", "Filament midpoint bend tolerance in Å at the chosen neighbor span")
             prompt_setting(args, "neighbor_distance_A", "Maximum neighbor distance in Å")
         if prompt_yes("Configure contaminant handling for CTF estimation?"):
@@ -1421,9 +1434,14 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
         summary += f" Mean-defocus search ±{args.defocus_range_A:g} Å from input, coarse step {args.defocus_step_A:g} Å."
         if args.defocus_max_range_A is not None:
             summary += f" Adaptive search cap ±{args.defocus_max_range_A:g} Å."
+    robust_filaments = args.spatial_prior in {"filament", "auto"} and args.filament_init == "robust"
+    variable_windows = args.defocus_max_range_A is not None or robust_filaments
     if args.spatial_prior in {"filament", "auto"}:
         summary += (f" Filament bending tolerance {args.filament_bend_A:g} Å at a {args.neighbor_distance_A:g} Å span. "
                     "Each trace and half-set has an independent height and slope.")
+        if robust_filaments:
+            summary += (" Testing a second start for outlying sites on runs of at least five positions. "
+                        "Neighbor predictions can extend the starting window up to any explicit cap.")
     if args.fourier_outlier_power:
         summary += f" Isolated Fourier power spike threshold {args.fourier_outlier_power:g}× shell background."
     if args.exclude_band_A:
@@ -1483,6 +1501,8 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
                        subparticle_edges=siblings, subparticle_prior_A=sibling_width)
         if args.defocus_max_range_A is not None and scopes[0] != "fixed":
             options["defocus_max_range_A"] = args.defocus_max_range_A
+        if robust_filaments and bending is not None and bending.nnz:
+            options["filament_start"] = filament_initialization(columns, bending, value[:, 0], args.defocus_range_A)
         return value, data, options
 
     astig_scope, prior_width = args.astigmatism, args.astigmatism_prior_A
@@ -1568,7 +1588,7 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
             eligible_impact, size=min(len(eligible_impact), args.impact_micrographs), replace=False)))
         impact_moments = []
         diagnostic_deltas = np.empty((len(particles), 3), dtype=np.float32)
-        diagnostic_windows = np.empty(len(particles), dtype=np.float32) if args.defocus_max_range_A else None
+        diagnostic_windows = np.empty(len(particles), dtype=np.float32) if variable_windows else None
         within_deltas = np.empty_like(diagnostic_deltas) if "particle" in (args.defocus, astig_scope) else None
         diagnostic_uncertainty = np.empty_like(diagnostic_deltas)
         diagnostic_held_out = np.empty((len(particles), 2), dtype=np.float32)
@@ -1655,18 +1675,19 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
             row.update(rebase_report[micrograph])
         row.update(defocus_start_range_A=args.defocus_range_A if scopes[0] != "fixed" else "",
                    defocus_grid_step_A=args.defocus_step_A if scopes[0] != "fixed" else "")
-        if args.defocus_max_range_A:
+        if variable_windows:
             windows = getattr(fit, "defocus_window_A", None)
             if windows is None:
                 windows = np.full(len(rows), args.defocus_range_A if scopes[0] != "fixed" else 0.)
             at_limit = np.isclose(np.abs(shifts[:, 0]), windows, rtol=1e-4, atol=.05) & (windows > 0)
-            row.update(defocus_cap_A=args.defocus_max_range_A,
+            cap = args.defocus_max_range_A
+            row.update(defocus_cap_A=cap if cap is not None else "",
                        defocus_incoming_p95_minus_p05_A=float(np.diff(np.percentile(value[:,0], [5, 95]))[0]),
                        defocus_window_expanded=int(np.count_nonzero(windows > args.defocus_range_A)),
                        defocus_outside_start=int(np.count_nonzero(np.abs(shifts[:,0]) > args.defocus_range_A + .05)),
                        defocus_window_p50_A=float(np.median(windows)), defocus_window_p90_A=float(np.percentile(windows,90)),
                        defocus_window_max_A=float(np.max(windows)), defocus_at_window_edge=int(at_limit.sum()),
-                       defocus_at_hard_cap=int(np.count_nonzero(at_limit & np.isclose(windows, args.defocus_max_range_A))))
+                       defocus_at_hard_cap=int(np.count_nonzero(at_limit & np.isclose(windows, cap))) if cap else 0)
         if args.retry_compact_outliers:
             retry_stats.setdefault("compact_insufficient_shells", 0)
             row.update(retry_stats)
@@ -1679,6 +1700,22 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
                        particles_with_fourier_exclusions=int(np.count_nonzero(counts)),
                        fourier_excluded_fraction_p90=float(np.percentile(counts / supported, 90)))
         bending = options["filament_curvature"]
+        tested = getattr(fit, "filament_start_A", None)
+        selected = getattr(fit, "filament_selected_rows", None)
+        if robust_filaments:
+            proposal = options.get("filament_start")
+            tried = np.flatnonzero(tested) if tested is not None else np.empty(0, dtype=np.intp)
+            chosen = tried[selected[tried]] if tried.size else tried
+            row.update(filament_suspect_sites=len(proposal.neighbors) if proposal is not None else 0,
+                       filament_suspect_particles=int(np.count_nonzero(proposal.correction_A)) if proposal is not None else 0,
+                       filament_tested_sites=len(np.unique(proposal.site_label[tried])) if tried.size else 0,
+                       filament_selected_sites=len(np.unique(proposal.site_label[chosen])) if chosen.size else 0,
+                       filament_start_accepted=int(chosen.size > 0),
+                       filament_max_prediction_change_A=float(np.max(np.abs(tested))) if tested is not None else 0.,
+                       filament_tested_at_cap=int(np.count_nonzero(
+                           at_limit[tried] & np.isclose(windows[tried], cap))) if cap else 0,
+                       filament_tested_outside_start=int(np.count_nonzero(
+                           np.abs(shifts[tried, 0]) > args.defocus_range_A + .05)))
         row.update(subparticle_prior_A=sibling_width, subparticle_prior_mode=sibling_setting,
                    filament_bending_constraints=0 if bending is None else bending.shape[0],
                    particles_with_filament_restraint=0 if bending is None else len(np.unique(bending.indices)),
@@ -1693,7 +1730,8 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
                 if pair is not None:
                     impact_moments.append(group_moments(*pair, columns["ctf/accel_kv"], columns["alignments3D/split"]))
             if bending is not None and bending.nnz:
-                collect_filament_examples(filament_examples, columns, bending, value[:, 0], updated[:, 0])
+                collect_filament_examples(filament_examples, columns, bending, value[:, 0], updated[:, 0],
+                                          filament_start_A=tested, filament_start_accepted=selected)
             diagnostic_deltas[rows] = shifts
             if within_deltas is not None:
                 within_deltas[rows] = shifts - shifts.mean(axis=0)
@@ -1709,11 +1747,11 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
             diagnostic_held_out[rows, 1] = scores["held_out_corr_after"]
             examples = np.flatnonzero(profile_rows[rows])
             if len(examples) and scopes[0] != "fixed":
-                extent = np.max(windows[examples]) if args.defocus_max_range_A else args.defocus_range_A
+                extent = np.max(windows[examples]) if variable_windows else args.defocus_range_A
                 offsets = np.unique(np.r_[profile_grid, np.linspace(-extent, extent, 81), shifts[examples, 0]])
                 training, validation = sample_defocus_profiles(data, shifts, examples, offsets)
                 for k, example in enumerate(examples):
-                    keep = np.abs(offsets) <= windows[example] if args.defocus_max_range_A else slice(None)
+                    keep = np.abs(offsets) <= windows[example] if variable_windows else slice(None)
                     profiles.append({"uid": int(columns["uid"][example]), "fitted_A": shifts[example, 0],
                                      "offsets_A": offsets[keep], "training": training[k, keep], "validation": validation[k, keep],
                                      "sigma_A": uncertainty[example, 0]})
@@ -1739,10 +1777,13 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
             last_log = now
         del data
     if job is not None:
+        plot_range = args.defocus_max_range_A or args.defocus_range_A
+        if robust_filaments:
+            plot_range = max(plot_range, float(np.max(diagnostic_windows, initial=0.)))
         figures = plot_figures(
             diagnostic_deltas, diagnostic_held_out[:, 0], diagnostic_held_out[:, 1],
             diagnostic_uncertainty, profiles, defocus_scope=args.defocus,
-            astigmatism_scope=astig_scope, defocus_range_A=args.defocus_max_range_A or args.defocus_range_A,
+            astigmatism_scope=astig_scope, defocus_range_A=plot_range,
             defocus_windows_A=diagnostic_windows,
             astigmatism_range_A=args.astigmatism_range_A, astigmatism_examples=astig_examples,
             saved_alpha=saved_alpha, profiled_gain=diagnostic_gain,
@@ -1752,13 +1793,29 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
                                      args.min_fit_resolution_A, model.max_resolution_A, args.defocus, astig_scope,
                                      split_summary=repeatability, within_deltas=within_deltas))
         upload_impact_table(job, diagnostic_deltas, within_deltas, arrays, model, (args.defocus, astig_scope), repeatability)
-        if diagnostic_windows is not None:
+        if args.defocus_max_range_A is not None:
             figures.append(adaptive_window_figure(diagnostic_windows, diagnostic_deltas[:, 0], report,
                                                   args.defocus_range_A, args.defocus_max_range_A))
         if args.spatial_prior in {"filament", "auto"}:
             count = sum(r["filament_bending_constraints"] for r in report)
             total = sum(r["particles_with_filament_restraint"] for r in report)
             job.log(f"Applied {count:,} filament bending restraints to {total:,} of {len(particles):,} particles.")
+            if robust_filaments:
+                suspect = sum(r["filament_suspect_sites"] for r in report)
+                tested_sites = sum(r["filament_tested_sites"] for r in report)
+                selected_count = sum(r["filament_selected_sites"] for r in report)
+                beyond = sum(r["filament_tested_outside_start"] for r in report)
+                job.log(f"Flagged {suspect:,} filament sites and tested {tested_sites:,} with two or more nearby "
+                        f"positions passing the training signal check. {selected_count:,} tested sites belonged "
+                        f"to groups where the second start improved the penalized training fit. {beyond:,} tested particles finished "
+                        "outside the initial defocus range.")
+                capped = sum(r["filament_tested_at_cap"] for r in report)
+                if capped:
+                    job.log(f"{capped:,} tested filament particles reached the ±{args.defocus_max_range_A:g} Å "
+                            "cap. Remaining defocus errors can pull neighboring segments away from the trace.")
+                if tested_sites and impact_moments:
+                    job.log("Both shell fits use the same incoming filament geometry. Agreement can reflect the "
+                            "restraint even when an individual segment has little image signal.")
             filament_plot = filament_curvature_figure(filament_examples)
             if filament_plot is not None:
                 figures.append(filament_plot)
@@ -3273,6 +3330,93 @@ def supported_filament_runs(columns, operator):
             yield group_rows, group_positions, source
 
 
+@dataclass(frozen=True)
+class FilamentStart:
+    correction_A: np.ndarray  # Zero away from suspect sites, shared by coincident copies.
+    run_label: np.ndarray     # -1 outside runs containing a suspect site.
+    site_label: np.ndarray    # Distinct positions, so repeats cannot supply extra anchors.
+    neighbors: np.ndarray     # Position IDs for each suspect site, padded with -1.
+
+
+def _filament_neighbors(count, index):
+    import numpy as np
+
+    width = min(6, count - 1)
+    left = np.clip(index - width // 2, 0, count - width - 1)
+    neighbors = left[:, None] + np.arange(width)
+    neighbors += neighbors >= index[:, None]
+    return neighbors
+
+
+def _filament_outliers(position, height, half_width):
+    """Predict each height independently of all copies at that position."""
+    import numpy as np
+
+    # Use up to three sites on each side, shifting the window at trace ends.
+    # Siegel's repeated median tolerates a second bad site in the neighborhood.
+    # Work in blocks so even a long filament needs no all-pairs distance matrix.
+    count = len(position)
+    width = min(6, count - 1)
+    result = np.zeros(count)
+    if width < 4:
+        return result
+    other = np.arange(width - 1)[None, :]
+    other = other + (other >= np.arange(width)[:, None])
+    for first in range(0, count, 4096):
+        index = np.arange(first, min(count, first + 4096))
+        neighbors = _filament_neighbors(count, index)
+        x = position[neighbors] - position[index, None]
+        y = height[neighbors]
+        slopes = (y[:, other] - y[:, :, None]) / (x[:, other] - x[:, :, None])
+        slope = np.median(np.median(slopes, axis=2), axis=1)
+        intercepts = y - slope[:, None] * x
+        predicted = np.median(intercepts, axis=1)
+        scatter = 1.4826 * np.median(np.abs(intercepts - predicted[:, None]), axis=1)
+        # Be conservative about noisy neighborhoods and extrapolation. Never
+        # extrapolate more than half the span of the supporting observations.
+        span = x[:, -1] - x[:, 0]
+        beyond = np.maximum(0., np.maximum(x[:, 0], -x[:, -1]))
+        threshold = np.maximum(min(200., max(100., half_width / 2)), 5. * scatter * (1. + beyond / span))
+        change = predicted - height[index]
+        suspect = (np.abs(change) > threshold) & (beyond <= .5 * span) & np.isfinite(change)
+        result[index[suspect]] = change[suspect]
+    return result
+
+
+def filament_initialization(columns, curvature, input_height, defocus_range_A):
+    """Propose leave-one-position-out starts on the exact runs used by the bending prior."""
+    import numpy as np
+
+    height = np.asarray(input_height, dtype=float)
+    if height.shape != (curvature.shape[1],) or not np.isfinite(height).all():
+        raise ValueError("Filament initialization requires one finite input height per particle")
+    correction = np.zeros_like(height)
+    run_label = np.full(len(height), -1, dtype=np.intp)
+    site_label = np.full_like(run_label, -1)
+    neighbor_blocks = []
+    runs = sites = 0
+    for rows, positions, _ in supported_filament_runs(columns, curvature):
+        if len(rows) < 5:
+            continue
+        position, starts, copies = np.unique(positions, return_index=True, return_counts=True)
+        if len(position) < 5:
+            continue
+        mean_height = np.add.reduceat(height[rows], starts) / copies
+        change = _filament_outliers(position, mean_height, defocus_range_A)
+        if not np.any(change):
+            continue
+        correction[rows] = np.repeat(change, copies)
+        run_label[rows] = runs
+        site_label[rows] = sites + np.repeat(np.arange(len(position)), copies)
+        local = _filament_neighbors(len(position), np.flatnonzero(change))
+        neighbors = np.full((len(local), 6), -1, dtype=np.intp)
+        neighbors[:, :local.shape[1]] = sites + local
+        neighbor_blocks.append(neighbors)
+        sites += len(position)
+        runs += 1
+    return FilamentStart(correction, run_label, site_label, np.concatenate(neighbor_blocks)) if runs else None
+
+
 # Fourier outlier detection
 
 
@@ -3985,6 +4129,9 @@ class FitResult:
     validation_after: np.ndarray
     shared_deltas: np.ndarray = None
     defocus_window_A: np.ndarray = None
+    filament_start_A: np.ndarray = None
+    filament_start_accepted: bool = False
+    filament_selected_rows: np.ndarray = None
 
 
 # Ordered from a shared astigmatism change to unrestricted particle changes.
@@ -4514,26 +4661,49 @@ class _ParameterFit:
         """Find components with no image information to anchor their defocus."""
         import numpy as np
         import torch
-        from scipy import sparse
-
         if support is None:
             support = ((self.fourier.image_power > 0) & torch.any(self.fourier.power > 0, dim=1)).cpu().numpy()
         if support.all():
             return np.empty(0, dtype=np.intp)
+        labels = self.constraint_components()
+        informed = np.zeros(labels.max() + 1, dtype=bool)
+        informed[labels[support]] = True
+        return np.flatnonzero(~informed[labels])
+
+    def constraint_components(self):
+        """Connected row labels for all active defocus restraints, including siblings."""
+        import numpy as np
+        from scipy import sparse
+
         # Use the bipartite incidence graph so ties between many copies stay sparse.
         incidence = self.constraints
+        rows = incidence.shape[1]
         if self.sibling_groups is not None:
             groups = self.sibling_groups
             membership = sparse.csr_matrix((np.ones(len(groups.rows)), (groups.family, groups.rows)),
-                                           shape=(len(groups.sizes), len(support)))
+                                           shape=(len(groups.sizes), rows))
             incidence = sparse.vstack([incidence, membership], format="csr")
         links = sparse.bmat([[None, incidence.T], [incidence, None]], format="csr")
         links.eliminate_zeros()
-        count, labels = sparse.csgraph.connected_components(links, directed=False)
-        labels = labels[:len(support)]
-        informed = np.zeros(count, dtype=bool)
-        informed[labels[support]] = True
-        return np.flatnonzero(~informed[labels])
+        return sparse.csgraph.connected_components(links, directed=False)[1][:rows]
+
+    def component_improvement(self, original, alternative, labels):
+        """Exact penalized score change by component, conditional on shared parameters."""
+        import numpy as np
+
+        before = self.fourier.likelihoods(original)
+        after = self.fourier.likelihoods(alternative)
+        gain = (after.double() - before.double()).cpu().numpy()
+        # For a quadratic cost the midpoint gradient gives the exact change.
+        # This includes the curvature, XY, pair and sparse sibling penalties.
+        midpoint = .5 * (original + alternative)
+        change = alternative - original
+        gain -= change[:, 0] * self.constraint_gradient(midpoint[:, 0])
+        prior = np.zeros_like(change)
+        prior[self.slots] = (self.prior_precision[self.parameter_indices] *
+                             (midpoint[self.slots] - self.prior_target[self.parameter_indices]))
+        gain -= np.sum(prior * change, axis=1)
+        return np.bincount(labels, weights=gain)
 
 
 def _validated_edges(edges, rows, label):
@@ -4788,11 +4958,89 @@ def _fit_particle_parameters(fitter, deltas, candidates, particle_defocus):
     return deltas
 
 
+def _supported_filament_start(fitter, proposal):
+    """Require signal at two nearby, distinct, non-suspect sites, before local optimization."""
+    import numpy as np
+
+    labels, sites = proposal.run_label, proposal.site_label
+    correction = proposal.correction_A
+    # At the common starting CTF, twice the profiled gain in noise units
+    # equals the squared positive cross term divided by model power. Requiring
+    # a matched-filter score >= 3 is a screening heuristic, not a p-value.
+    strength = fitter.fourier.likelihoods(fitter.unpack(fitter.initial)).cpu().numpy()
+    anchor = (labels >= 0) & (correction == 0) & (strength >= 4.5)
+    has_signal = np.zeros(sites.max() + 2, dtype=bool)  # Last slot for -1 padding.
+    has_signal[sites[anchor]] = True
+    supported = has_signal[proposal.neighbors].sum(axis=1) >= 2
+    if not supported.any():
+        return None, None
+    tested = np.zeros_like(has_signal)
+    tested[np.unique(sites[correction != 0])[supported]] = True
+    active = np.zeros(labels.max() + 2, dtype=bool)
+    active[labels[tested[sites]]] = True
+    return np.where(tested[sites], correction, 0.), active[labels]
+
+
+def _try_filament_start(fitter, deltas, windows, proposal, half_width, cap):
+    """Optimize a second start and compare each independent group on training data."""
+    import numpy as np
+
+    prediction, active = _supported_filament_start(fitter, proposal)
+    if prediction is None:
+        return deltas, windows, None, None
+    indices = fitter.defocus_parameters
+    original_bounds = fitter.bounds[indices]
+    trial_windows = np.maximum(original_bounds, np.abs(prediction) + half_width)
+    if cap is not None:
+        np.minimum(trial_windows, cap, out=trial_windows)
+    # Restart the whole affected run. A bad, bound-limited ordinary fit may
+    # already have pulled several of the neighboring heights away from the line.
+    initial_z = np.clip(fitter.initial[indices] + prediction, -trial_windows, trial_windows)
+    current = fitter.initial.copy()
+    current[fitter.parameter_indices] = deltas[fitter.slots]
+    start = current.copy()
+    start[indices[active]] = initial_z[active]
+    original_frozen = fitter.frozen
+    # Compare disconnected runs independently, with any common astigmatism
+    # held at the ordinary optimum until the winning starts are assembled.
+    components = fitter.constraint_components()
+    shared = np.bincount(fitter.parameter_indices) > 1
+    frozen = np.ones_like(start, dtype=bool)
+    frozen[fitter.mapping[fitter.slots & active[:, None]]] = False
+    frozen |= shared
+    if original_frozen is not None:
+        frozen |= original_frozen
+        start[frozen] = current[frozen]
+    fitter.frozen = frozen
+    fitter.bounds[indices[active]] = trial_windows[active]
+    try:
+        alternative = fitter.optimize(start)
+        gain = fitter.component_improvement(deltas, alternative, components)
+        selected = active & (np.isfinite(gain) & (gain > 0))[components]
+        if not selected.any():
+            return deltas, windows, prediction, selected
+        result = np.where(selected[:, None], alternative, deltas)
+        limits = np.where(selected, trial_windows, original_bounds)
+        if shared.any():
+            # Reoptimize the common astigmatism together with the chosen runs.
+            fitter.bounds[indices] = limits
+            frozen[:] = True
+            frozen[fitter.mapping[fitter.slots & selected[:, None]]] = False
+            if original_frozen is not None:
+                frozen |= original_frozen
+            start[fitter.parameter_indices] = result[fitter.slots]
+            result = fitter.optimize(start)
+        return result, limits, prediction, selected
+    finally:
+        fitter.bounds[indices] = original_bounds
+        fitter.frozen = original_frozen
+
+
 @_no_grad
 def fit_ctf(data, baseline, *, defocus_scope, astigmatism_scope, defocus_range_A,
             defocus_step_A, astigmatism_range_A, astigmatism_prior_A, edges=None,
             spatial_prior_A=0, spatial_target=None, subparticle_edges=None, subparticle_prior_A=0,
-            filament_curvature=None, defocus_max_range_A=None):
+            filament_curvature=None, defocus_max_range_A=None, filament_start=None):
     """Fit bounded offsets from each input CTF, using only training frequencies.
 
     The data term is the explained weighted Fourier power after fitting a
@@ -4806,8 +5054,9 @@ def fit_ctf(data, baseline, *, defocus_scope, astigmatism_scope, defocus_range_A
     correction across siblings, so any group-wide offset must come from the
     image data or connected spatial neighbors. Filament curvature penalizes
     changes in slope of the final mean defocus along the ordered segment trace.
-    When a maximum defocus range is supplied, a wider basin must improve the
-    same trial defocus in two disjoint training-shell sets before widening.
+    Adaptive widening tests the same trial in two disjoint training-shell sets.
+    An optional filament start also tests a local geometric prediction against
+    the ordinary joint fit. Both routes respect a supplied maximum range.
     """
     import numpy as np
     import torch
@@ -4837,11 +5086,19 @@ def fit_ctf(data, baseline, *, defocus_scope, astigmatism_scope, defocus_range_A
         or not np.isfinite(filament_curvature.data).all()
     ):
         raise ValueError("The filament bending operator must be a finite sparse matrix over particle rows")
+    if filament_start is not None and (
+        defocus_scope != "particle" or defocus_range_A <= 0 or filament_curvature is None or not filament_curvature.nnz
+        or any(v.shape != (len(baseline),) for v in (filament_start.correction_A, filament_start.run_label,
+                                                      filament_start.site_label))
+        or not np.isfinite(filament_start.correction_A).all()
+    ):
+        raise ValueError("Filament starts require matching particle defocus and curvature data")
     training = _FourierFit(data, False)
     initial = np.zeros_like(baseline)
     train_before = training.correlations(initial)
     selected_scopes = tuple(scope if bound > 0 else "fixed" for scope, bound in zip(scopes, bounds))
     windows = None
+    filament_start_A, filament_selected_rows = None, None
     if adaptive:
         windows = np.full(len(baseline), defocus_range_A if selected_scopes[0] != "fixed" else 0., dtype=float)
     expand = adaptive and selected_scopes[0] != "fixed" and defocus_max_range_A > defocus_range_A
@@ -4900,6 +5157,9 @@ def fit_ctf(data, baseline, *, defocus_scope, astigmatism_scope, defocus_range_A
                 proposed[isolated] = free_deltas[isolated, 0]
             if np.any(windows > defocus_range_A):
                 deltas = _polish_adaptive_defocus(fitter, deltas, proposed, windows, shared_deltas)
+        if filament_start is not None:
+            deltas, windows, filament_start_A, filament_selected_rows = _try_filament_start(
+                fitter, deltas, windows, filament_start, defocus_range_A, defocus_max_range_A)
         if isolated is not None:
             deltas[isolated] = free_deltas[isolated]
             del free_fit
@@ -4928,6 +5188,9 @@ def fit_ctf(data, baseline, *, defocus_scope, astigmatism_scope, defocus_range_A
         validation.correlations(deltas),
         shared_deltas,
         windows,
+        filament_start_A,
+        bool(filament_selected_rows is not None and filament_selected_rows.any()),
+        filament_selected_rows,
     )
 
 
@@ -6489,23 +6752,36 @@ def _gain_figure(saved_alpha, profiled_gain):
     return figure
 
 
-def collect_filament_examples(examples, columns, curvature, input_height, final_height, *, limit=4):
-    """Retain the longest supported filament runs for the External job plot."""
+def collect_filament_examples(examples, columns, curvature, input_height, final_height, *, limit=4,
+                              filament_start_A=None, filament_start_accepted=False):
+    """Prefer runs with alternate starts, then the longest supported runs."""
     import numpy as np
 
+    if filament_start_A is not None:
+        filament_start_A = np.asarray(filament_start_A)
     for rows, position, source in supported_filament_runs(columns, curvature):
         sites, starts, counts = np.unique(position, return_index=True, return_counts=True)
         span = float(sites[-1] - sites[0])
-        rank = (len(sites), span)
+        offsets = (np.add.reduceat(filament_start_A[rows], starts, dtype=np.float64) / counts
+                   if filament_start_A is not None else None)
+        flagged = np.flatnonzero(offsets) if offsets is not None else np.empty(0, dtype=np.intp)
+        rank = (bool(flagged.size), len(sites), span)
         if limit <= 0 or (len(examples) >= limit and rank <= examples[-1]["rank"]):
             continue
         before = np.add.reduceat(input_height[rows], starts, dtype=np.float64) / counts
         after = np.add.reduceat(final_height[rows], starts, dtype=np.float64) / counts
         reference = float(np.mean(before))
         sampled = np.linspace(0, len(sites) - 1, min(400, len(sites)), dtype=np.intp)
+        if flagged.size and len(sites) > 400:
+            # Keep sparse outliers visible even when a long trace is thinned.
+            keep = flagged[np.linspace(0, flagged.size - 1, min(398, flagged.size), dtype=np.intp)]
+            sampled = np.union1d(keep, np.linspace(0, len(sites) - 1, 400 - len(keep), dtype=np.intp))
         row = rows[0]
+        selected = (filament_start_accepted[row] if np.ndim(filament_start_accepted) else filament_start_accepted)
         examples.append(dict(rank=rank, position_A=sites[sampled] - sites[0],
                              input_A=before[sampled] - reference, applied_A=after[sampled] - reference,
+                             start_A=offsets[sampled] if flagged.size else None,
+                             start_accepted=bool(selected),
                              reference_A=reference, particles=len(rows), sites=len(sites), source=source,
                              filament=int(columns[FILAMENT_FIELD][row]), micrograph=int(columns[MICROGRAPH_FIELD][row]),
                              half="AB"[int(columns[SPLIT_FIELD][row])]))
@@ -6525,9 +6801,15 @@ def filament_curvature_figure(examples):
     grid = figure.add_gridspec(rows + 1, columns, height_ratios=[1.] * rows + [.13])
     legend = figure.add_subplot(grid[-1, :])
     legend.set_axis_off()
-    legend.legend(handles=[Line2D([], [], color=GRAY, linestyle="--", marker=".", label="Input"),
-                           Line2D([], [], color=BLUE, marker=".", label="Applied")],
-                  loc="center", ncol=2, frameon=False, fontsize=9, labelcolor=INK)
+    handles = [Line2D([], [], color=GRAY, linestyle="--", marker=".", label="Input"),
+               Line2D([], [], color=BLUE, marker=".", label="Applied")]
+    starts = {ex["start_accepted"] for ex in examples if ex.get("start_A") is not None}
+    markers_by_fit = {True: dict(marker="D", color=GREEN), False: dict(marker="s", color=ORANGE)}
+    for accepted, label in ((True, "Start selected"), (False, "Start rejected")):
+        if accepted in starts:
+            handles.append(Line2D([], [], **markers_by_fit[accepted], markerfacecolor="none",
+                                  linestyle="none", label=label))
+    legend.legend(handles=handles, loc="center", ncol=len(handles), frameon=False, fontsize=9, labelcolor=INK)
     figure.suptitle("Mean defocus along supported filament segments", color=INK, fontweight="bold", fontsize=14)
     figure.supylabel("Mean defocus relative to input run mean (Å)", fontsize=10, color=INK)
     for index, example in enumerate(examples):
@@ -6544,12 +6826,23 @@ def filament_curvature_figure(examples):
         markers = dict(marker=".", markersize=4 if len(positions) > 20 else 7)
         axis.plot(positions, example["input_A"], color=GRAY, linestyle="--", linewidth=1.2, **markers)
         axis.plot(positions, example["applied_A"], color=BLUE, linewidth=1.5, **markers)
+        if example.get("start_A") is not None:
+            flagged = example["start_A"] != 0
+            target = example["input_A"] + example["start_A"]
+            axis.plot(positions[flagged], target[flagged], **markers_by_fit[example["start_accepted"]],
+                      linestyle="none", markerfacecolor="none", markersize=8, markeredgewidth=1.5, zorder=4)
         axis.text(.97, .98, details, transform=axis.transAxes, va="top", ha="right", fontsize=8, color=INK,
                   bbox={"facecolor": "white", "edgecolor": "none", "alpha": .92})
         axis.margins(x=.045, y=.27)
+        if example.get("start_A") is not None:
+            bottom, top = axis.get_ylim()
+            axis.set_ylim(bottom, top + .16 * (top - bottom))
     caption = ("Each panel shows one run connected by the applied filament curvature restraint. "
                "Each plotted site is the mean of any particles at its position. "
                "Positions are projected distances and heights are measured as mean defocus.")
+    if starts:
+        caption += (" Open markers show neighbor predictions before the shared correction and any cap. "
+                    "Each connected group keeps the better joint training fit. The blue line shows the final values.")
     return figure, caption
 
 
