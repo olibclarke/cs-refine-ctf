@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -105,7 +105,7 @@ DEFAULT_ISOTROPIC_PADDING = "matched"
 
 def _isotropic_search_defaults(args):
     """Apply model-specific defaults after either the CLI or the chooser selects the model."""
-    width, step = (1., .2) if args.isotropic_mag in ("particle", "combined") else (.5, .1)
+    width, step = (1., .2) if args.isotropic_mag in ("particle", "combined", "detector") else (.5, .1)
     if "isotropic_max_percent" not in args.supplied:
         args.isotropic_max_percent = width
     if "isotropic_step_percent" not in args.supplied:
@@ -160,14 +160,27 @@ def build_parser():
         "Off by default. Publishing writes resampled stacks at the original pixel size and box size. "
         "For magnification alone, add --defocus fixed --astigmatism fixed.",
     )
-    scale.add_argument("--isotropic-mag", choices=("off", "defocus", "position", "micrograph", "particle", "combined"),
-                       default="off", help="Use particle for individual scales or combined for micrograph offsets "
-                                           "plus a shared quadratic detector field. Particle scales can absorb "
-                                           "real structural differences.")
+    scale.add_argument("--isotropic-mag", choices=("off", "defocus", "position", "micrograph", "particle", "combined", "detector"),
+                       default="off", help="Use detector for one shared quadratic XY field, combined for a field "
+                                           "plus free micrograph offsets, or particle for individual scales. "
+                                           "Particle scales can absorb real structural differences.")
+    scale.add_argument("--detector-defocus", action="store_true",
+                       help="Add a linear dependence on incoming micrograph mean defocus to the detector model")
+    scale.add_argument("--acquisition-groups", choices=("none", "leginon", "epu", "exposure", "csv"), default="none",
+                       help="Detector model offsets by Leginon or EPU grid square, CryoSPARC CTF exposure group, "
+                            "or explicit CSV. Default none. No acquisition time is inferred.")
+    scale.add_argument("--acquisition-csv", type=Path, metavar="FILE",
+                       help="CSV with micrograph_uid,group columns. Implies --acquisition-groups csv.")
+    scale.add_argument("--acquisition-movies", metavar="JUID[:GROUP]",
+                       help="Read Leginon or EPU movie paths from this exposure output by UID. "
+                            "Otherwise use particle micrograph paths.")
+    scale.add_argument("--isotropic-limit", choices=("apply", "keep-input"), default="apply",
+                       help="At the search limit, apply the bounded estimate (default) or keep unit scale. "
+                            "Checks raw peaks for particle/micrograph fits and final scale in all modes.")
     scale.add_argument("--isotropic-max-percent", type=positive,
-                       help="Search half-width in log percent (default 1 for particle or combined, 0.5 otherwise)")
+                       help="Search half-width in log percent (default 1 for particle, combined or detector, 0.5 otherwise)")
     scale.add_argument("--isotropic-step-percent", type=positive,
-                       help="Maximum spacing in log percent (default 0.2 for particle or combined, 0.1 otherwise)")
+                       help="Maximum spacing in log percent (default 0.2 for particle, combined or detector, 0.1 otherwise)")
     scale.add_argument("--isotropic-prior-percent", type=astigmatism_prior, default="auto", metavar="PERCENT|auto",
                        help="Particle or micrograph restraint width in log percent (default auto, 0 disables). "
                             "In combined mode this applies to the micrograph offsets only")
@@ -246,6 +259,10 @@ def parse_args(argv=None):
     args.converters = {action.dest: action.type for action in parser._actions if action.type is not None}
     for name in set(destinations) - args.supplied:
         setattr(args, name, parser.get_default(name))
+    if args.acquisition_csv is not None and "acquisition_groups" not in args.supplied:
+        args.acquisition_groups = "csv"
+    if args.interactive and "isotropic_mag" not in args.supplied and _detector_requested(args):
+        args.isotropic_mag = "detector"
     _isotropic_search_defaults(args)
     if args.instance_info is None:
         default_info = Path.home() / "instance_info.json"
@@ -275,6 +292,11 @@ def parse_args(argv=None):
     return args
 
 
+def _detector_requested(args):
+    return bool(args.detector_defocus or args.acquisition_groups != "none" or args.acquisition_csv
+                or args.acquisition_movies)
+
+
 def validate_args(args):
     missing = [f"--{name}" for name in ("project", "workspace", "particles") if not getattr(args, name)]
     if missing:
@@ -302,6 +324,14 @@ def validate_args(args):
         raise ValueError("select defocus, astigmatism, --global-anisomag or --isotropic-mag")
     if args.isotropic_mag == "off" and any(k.startswith("isotropic_") and k != "isotropic_mag" for k in args.supplied):
         raise ValueError("isotropic search and stack options require --isotropic-mag")
+    if _detector_requested(args) and args.isotropic_mag != "detector":
+        raise ValueError("Acquisition groups and --detector-defocus require --isotropic-mag detector")
+    if (args.acquisition_groups == "csv") != (args.acquisition_csv is not None):
+        raise ValueError("Use --acquisition-csv FILE with CSV grouping only")
+    if args.acquisition_csv is not None and not args.acquisition_csv.expanduser().is_file():
+        raise ValueError(f"Cannot read acquisition group CSV {args.acquisition_csv}")
+    if args.acquisition_movies and args.acquisition_groups not in ("leginon", "epu"):
+        raise ValueError("--acquisition-movies requires Leginon or EPU grouping")
     if "isotropic_prior_percent" in args.supplied and args.isotropic_mag not in ("micrograph", "particle", "combined"):
         raise ValueError("--isotropic-prior-percent requires --isotropic-mag micrograph, particle or combined")
     if args.isotropic_max_percent > 10 or args.isotropic_max_percent / args.isotropic_step_percent > 50:
@@ -352,6 +382,7 @@ def source_group(project, endpoint, default_group, type_name, required_slots):
 
 PARTICLE_OUTPUT = ("particles", "particle", {"blob", "ctf", "alignments3D", "location"})
 VOLUME_OUTPUT = ("volume", "volume", {"map_half_A", "map_half_B"})
+MOVIE_OUTPUT = ("imported_movies", "exposure", {"movie_blob"})
 
 
 class _GoBack(Exception):
@@ -597,9 +628,12 @@ def choose_fit_parameters(args):
 def guided_fit(args, particles, volume_slots, cs=None):
     import numpy as np
 
+    if _detector_requested(args) and "isotropic_mag" not in args.supplied:
+        args.isotropic_mag = "detector"
     # A scale-specific flag requests the model chooser even if anisotropy
     # was set separately. An explicit --isotropic-mag off remains binding.
-    if "isotropic_mag" not in args.supplied and any(k.startswith("isotropic_") for k in args.supplied):
+    if ("isotropic_mag" not in args.supplied and not _detector_requested(args)
+            and any(k.startswith("isotropic_") for k in args.supplied)):
         args.isotropic_mag = "micrograph"
     choose_fit_parameters(args)
     if args.defocus != "fixed":
@@ -625,12 +659,13 @@ def guided_fit(args, particles, volume_slots, cs=None):
                 args.isotropic_mag = "micrograph"
     if args.isotropic_mag != "off":
         print("Experimental isotropic magnification writes new stacks at the original box and pixel size.")
-        if "isotropic_mag" not in args.supplied:
+        if "isotropic_mag" not in args.supplied and not _detector_requested(args):
             models = [("micrograph", "One scale per micrograph"), ("particle", "One scale per particle")]
             if "isotropic_prior_percent" not in args.supplied:
                 models.append(("defocus", "Linear trend with micrograph mean defocus"))
             if set(XY_FIELDS[:2]) <= fields and "isotropic_prior_percent" not in args.supplied:
-                models.append(("position", "Quadratic trend across the detector"))
+                models.append(("position", "Detector trend centered separately on each micrograph"))
+                models.append(("detector", "One detector field, optional defocus and acquisition groups"))
             if set(XY_FIELDS[:2]) <= fields:
                 models.append(("combined", "One scale per micrograph plus a shared quadratic detector field"))
             args.isotropic_mag = choose_option("Isotropic magnification model", models, args.isotropic_mag)
@@ -639,6 +674,29 @@ def guided_fit(args, particles, volume_slots, cs=None):
             print("Particle scale can absorb real structural differences. Check for variation between states.")
         elif args.isotropic_mag == "combined":
             print("Check whether molecular states cluster by micrograph or detector position.")
+        elif args.isotropic_mag == "detector":
+            if "detector_defocus" not in args.supplied:
+                args.detector_defocus = prompt_yes("Include micrograph mean defocus in the scale model?")
+            if "acquisition_groups" not in args.supplied and not args.acquisition_csv:
+                choices = [("leginon", "Grid square from the recorded filename"),
+                           ("epu", "Explicit GridSquare ID in the path")]
+                if not args.acquisition_movies:
+                    choices = [("none", "No group offsets"), *choices,
+                               ("exposure", "Existing CryoSPARC CTF exposure groups"),
+                               ("csv", "Group by micrograph UID, including SerialEM")]
+                args.acquisition_groups = choose_option("Acquisition groups", choices, choices[0][0])
+            if args.acquisition_groups == "csv" and not args.acquisition_csv:
+                label = "Group CSV (micrograph_uid,group)"
+                while True:
+                    path = Path(_read_answer(label)).expanduser()
+                    if path.is_file():
+                        args.acquisition_csv = Path(_accept_answer(label, str(path)))
+                        break
+                    _reject_answer()
+                    print("Enter a readable CSV path.")
+            if args.acquisition_groups in ("leginon", "epu") and "acquisition_movies" not in args.supplied:
+                prompt_setting(args, "acquisition_movies", "Movie job for original paths (JUID or JUID:GROUP)",
+                               blank="use particle paths")
         prompt_setting(args, "isotropic_max_percent", "Maximum scale change (± %)", check=lambda v: v <= 10)
         if args.isotropic_mag in ("particle", "micrograph", "combined"):
             label = "Micrograph scale restraint" if args.isotropic_mag == "combined" else "Scale restraint"
@@ -681,6 +739,10 @@ def guided_fit(args, particles, volume_slots, cs=None):
                 args.isotropic_padding = choose_option(
                     "Particle edge padding", [("matched", "Noise matched to each particle's background"),
                                               ("zero", "Use zeros outside the box")], args.isotropic_padding)
+            if "isotropic_limit" not in args.supplied:
+                args.isotropic_limit = choose_option(
+                    "At the magnification search limit", [("apply", "Apply the bounded estimate"),
+                                                          ("keep-input", "Leave scale unchanged")], args.isotropic_limit)
         if args.global_anisomag:
             prompt_setting(args, "anisomag_micrographs", "Micrographs for anisotropic magnification (0 uses all)")
             prompt_setting(args, "anisomag_max_percent", "Maximum principal log stretch in percent")
@@ -1591,10 +1653,10 @@ def _combined_pool(scores, inverse, usable, minimum):
 
 
 def _combined_scale_solution(grid, scores, inverse, design, usable, minimum):
-    """Jointly maximize the training correlations over G offsets and at most five slopes.
+    """Jointly maximize training correlations over G offsets and shared slopes.
 
-    The dense part is N by 5. Gathering offsets and reducing their gradients by
-    micrograph avoids an N by G design, even when G is in the tens of thousands.
+    The dense part is N by 5 (6 with defocus). Gathering offsets and reducing
+    gradients by group avoids forming an N by G design.
     """
     import numpy as np
     from scipy.optimize import minimize
@@ -1735,8 +1797,276 @@ def _combined_isotropic(grid, scores, ids, xy, prior, minimum, folds, info):
     return fitted, info
 
 
+def detector_path_group(value, source):
+    """Return a recorded square label, or None when the path has no square."""
+    import re
+
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    path = str(value).strip().removeprefix(">").replace("\\", "/")
+    folder, _, name = path.rpartition("/")
+    # Motion correction may prepend one or more padded CryoSPARC UIDs.
+    name = re.sub(r"^(?:[0-9]{15,21}_)+", "", name)
+    if source == "leginon":
+        match = re.match(r"(.+?_[0-9]+sq)(?=[_.-]|$)", name, re.I)
+        return match[1] if match else None
+    if source != "epu":
+        raise ValueError("Select leginon or epu for acquisition groups from filenames")
+    # A FoilHole or Data ID is not a square ID. Retain session context when present.
+    path = folder + "/" + name
+    hits = list(re.finditer(r"(?<![a-z0-9])GridSquare_([0-9]+)(?![a-z0-9])", path, re.I))
+    if not hits:
+        return None
+    if len({m[1] for m in hits}) != 1:
+        raise ValueError("Conflicting GridSquare IDs in one EPU path. Use a micrograph UID CSV.")
+    prefix = path[:hits[0].start()].rstrip("/._-")
+    prefix = re.sub(r"(?i)(?:^|[/_])FoilHole_[^/]*$", "", prefix)
+    prefix = re.sub(r"(?i)(?:^|/)Images-Disc[0-9]+$", "", prefix)
+    return (prefix + "/" if prefix else "") + "GridSquare_" + hits[0][1]
+
+
+def _detector_group_csv(path):
+    """Read UIDs as decimal text, preserving all 64 bits and rejecting duplicates."""
+    import csv
+    from pathlib import Path
+
+    if path is None:
+        raise ValueError("Acquisition groups require a CSV with micrograph_uid,group columns")
+    labels = {}
+    with Path(path).expanduser().open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = [k.strip() for k in next(reader, [])]
+        if any(header.count(k) != 1 for k in ("micrograph_uid", "group")):
+            raise ValueError("Expected one micrograph_uid and one group column in the acquisition CSV")
+        idx, col = header.index("micrograph_uid"), header.index("group")
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError(f"Wrong column count on acquisition CSV line {reader.line_num}")
+            raw, label = row[idx].strip(), row[col].strip()
+            if not raw.isascii() or not raw.isdecimal() or not 0 < int(raw) < 2**64:
+                raise ValueError(f"Expected an exact positive uint64 micrograph_uid on CSV line {reader.line_num}")
+            key = int(raw)
+            if key in labels:
+                raise ValueError(f"Duplicate micrograph_uid {key} on CSV line {reader.line_num}")
+            if not label or not label.isprintable():
+                raise ValueError(f"Expected a nonempty printable group on CSV line {reader.line_num}")
+            labels[key] = label
+    return labels
+
+
+def detector_acquisition_groups(particles, micrographs, source, group_csv=None):
+    """Assign one group per micrograph. Missing square labels get the common field only."""
+    import numpy as np
+
+    if source not in ("none", "leginon", "epu", "exposure", "csv"):
+        raise ValueError(f"Unknown detector acquisition group source {source!r}")
+    labels = dict.fromkeys(map(int, micrographs))
+    extra = 0
+    if source == "csv":
+        table = _detector_group_csv(group_csv)
+        missing = labels.keys() - table.keys()
+        if missing:
+            raise ValueError(f"Acquisition CSV is missing {len(missing):,} selected micrographs "
+                             f"(example UID {min(missing)})")
+        extra = len(table) - len(labels)
+        labels = {key: table[key] for key in labels}
+    elif source != "none":
+        field = "ctf/exp_group_id" if source == "exposure" else "location/micrograph_path"
+        fields = particles.fields() if hasattr(particles, "fields") else particles.keys()
+        if field not in fields:
+            raise ValueError(f"{source} grouping requires {field}. Supply a micrograph UID CSV instead.")
+        data = np.asarray(particles[field])
+        if data.ndim != 1 or (source == "exposure" and data.dtype.kind not in "iu"):
+            raise ValueError(f"Expected one {'integer ' if source == 'exposure' else ''}{field} per particle")
+        for key, rows in micrographs.items():
+            value = data[rows[0]]
+            if not np.all(data[rows] == value):
+                raise ValueError(f"Conflicting {field} values on micrograph {key}")
+            labels[int(key)] = str(int(value)) if source == "exposure" else detector_path_group(value, source)
+    assigned = {k: v for k, v in labels.items() if v is not None}
+    distinct = sorted(set(assigned.values()))
+    if source != "none" and len(distinct) < 2:
+        raise ValueError(f"{source} grouping found {len(distinct)} distinct groups on "
+                         f"{len(assigned):,}/{len(labels):,} micrographs. Use a micrograph UID CSV "
+                         "or disable acquisition offsets.")
+    if assigned and len(distinct) == len(assigned):
+        raise ValueError("Each matched micrograph has its own group. Use combined for per-micrograph offsets.")
+    n = sum(len(rows) for rows in micrographs.values())
+    used = sum(len(micrographs[key]) for key in assigned)
+    info = dict(source=source, groups=len(distinct), assigned_micrographs=len(assigned),
+                unassigned_micrographs=len(labels)-len(assigned), assigned_particles=used,
+                unassigned_particles=n-used, examples=distinct[:3], extra_csv_rows=extra)
+    return labels, info
+
+
+def _movie_group_paths(movies, micrographs, directory, source):
+    """Match movie paths to picks by exact UID. Import symlinks may retain EPU directories."""
+    import os
+    import numpy as np
+
+    ids = np.asarray(movies["uid"])
+    if ids.ndim != 1 or ids.dtype.kind not in "iu" or np.any(ids <= 0):
+        raise ValueError("Movie UIDs must be positive integers")
+    if np.shape(movies["movie_blob/path"]) != ids.shape:
+        raise ValueError("Expected one movie path per movie UID")
+    lookup = {}
+    for key, path in zip(ids, movies["movie_blob/path"]):
+        if int(key) in lookup:
+            raise ValueError(f"Duplicate movie UID {key}")
+        lookup[int(key)] = path
+    result = np.empty(sum(map(len, micrographs.values())), dtype=object)
+    for key, rows in micrographs.items():
+        if key not in lookup:
+            raise ValueError(f"Movie output does not cover micrograph UID {key}. Use a UID-to-group CSV.")
+        value = lookup[key]
+        if source == "epu" and value and detector_path_group(value, source) is None:
+            # Read the link itself. Archived movie data may be offline.
+            path = project_path(directory, value)
+            if path.is_symlink():
+                target = os.readlink(path)
+                value = str(Path(os.path.normpath(path.parent / target)))
+        result[rows] = value
+    return {"location/micrograph_path": result}
+
+
+def prepare_detector_groups(args, particles, micrographs, directory, *, movies=None, job=None):
+    data = particles if movies is None else _movie_group_paths(movies, micrographs, directory, args.acquisition_groups)
+    labels, summary = detector_acquisition_groups(data, micrographs, args.acquisition_groups, args.acquisition_csv)
+    if args.acquisition_groups != "none":
+        counts = Counter(label for label in labels.values() if label is not None)
+        if sum(n >= 2 for n in counts.values()) < 2:
+            raise ValueError("Acquisition offsets need at least two groups with two or more micrographs each. "
+                             "Check group IDs, increase the sample or disable acquisition offsets.")
+        print_progress(f"Acquisition groups ({args.acquisition_groups}) — {summary['groups']:,} groups on "
+                       f"{summary['assigned_micrographs']:,}/{len(labels):,} micrographs. "
+                       f"{summary['unassigned_particles']:,} particles without a group use the common field only.", job)
+        print_progress("Example groups — " + ", ".join(summary["examples"]), job)
+    if args.acquisition_movies:
+        summary["movie_source"] = args.acquisition_movies
+    return labels, summary
+
+
+def _detector_isotropic(grid, scores, ids, xy, defocus_A, labels, include_defocus, folds, info):
+    """One globally centered field. Intercepts differ only by explicit acquisition group."""
+    import numpy as np
+
+    xy = np.asarray(xy, dtype=float)
+    if xy.shape != (len(ids), 2):
+        raise ValueError("Shared detector fitting requires X and Y coordinates")
+    valid = np.isfinite(xy).all(1) & ((xy >= 0) & (xy <= 1)).all(1)
+    if not valid.any():
+        raise ValueError("No valid fractional detector coordinates")
+    keys, inverse, size = np.unique(ids, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
+    u, v = np.where(valid[:, None], xy, .5).T - .5
+    terms = [u, v, u*u, u*v, v*v]
+    names = ["x", "y", "xx", "xy", "yy"]
+    if include_defocus:
+        df = np.asarray(defocus_A, dtype=float)
+        if df.shape != ids.shape or not np.isfinite(df).all():
+            raise ValueError("Detector defocus trend requires finite incoming defoci")
+        terms.append((np.bincount(inverse, weights=df) / size / 1e4)[inverse])
+        names.append("mean_defocus_um")
+    X = np.column_stack(terms)
+    center = X[valid].mean(axis=0)
+    X -= center
+    labels = {} if labels is None else labels
+    levels = sorted({labels.get(int(key)) for key in keys if labels.get(int(key)) is not None})
+    codes = {name: index for index, name in enumerate(levels)}
+    group = np.array([codes.get(labels.get(int(key)), -1) for key in keys])
+    mapped = group[inverse]
+    # Fit only groups with signal from at least two distinct exposures. Unknown
+    # or unsupported groups get zero offset, never a shared 'missing' group.
+    def solve(s):
+        usable = valid & _isotropic_support(s)
+        observed = np.bincount(inverse[usable], minlength=len(keys)) > 0
+        usable_levels = np.bincount(group[observed & (group >= 0)], minlength=len(levels)) >= 2
+        fit_groups = np.flatnonzero(usable_levels)
+        grouped = len(fit_groups) >= 2
+        use = usable & np.isin(mapped, fit_groups) if grouped else usable
+        offsets = np.zeros(len(levels))
+        supported = np.zeros(len(levels), dtype=bool)
+        if not use.any():
+            return np.zeros(X.shape[1]), offsets, supported, 0, 0, False, 0., 0
+        idx = np.searchsorted(fit_groups, mapped[use]) if grouped else np.zeros(use.sum(), dtype=int)
+        raw, _, beta, active, rank, nit, success = _combined_scale_solution(
+            grid, s[use], idx, X[use], np.ones(len(idx), dtype=bool), 1)
+        weights = np.bincount(idx) * active
+        nuisance = float(np.average(raw, weights=weights)) if weights.sum() else 0.
+        if grouped and active.sum() >= 2:
+            supported[fit_groups[active]] = True
+            offsets[supported] = raw[active] - nuisance
+        return beta, offsets, supported, rank, nit, success, nuisance, int(weights.sum())
+
+    beta, offsets, supported, rank, nit, success, nuisance, nfit = solve(scores)
+    detector = X[:, :5] @ beta[:5]
+    focus = X[:, 5] * beta[5] if include_defocus else np.zeros(len(ids))
+    by_group = np.r_[offsets, 0.][mapped]
+    prediction = detector + focus + by_group
+    centered = prediction - prediction[valid].mean()
+    pct = _center_isotropic(prediction, valid.astype(float), grid[-1])
+    info.update(detector_defocus=bool(include_defocus), coefficient_names=names, coefficients=beta.tolist(),
+                feature_means=center.tolist(), design_rank=rank, iterations=nit, converged=success,
+                map_offset_percent=nuisance, supported_units=int(nfit), supported_particles=int(nfit),
+                applied_particles=int(valid.sum()), invalid_xy=int((~valid).sum()),
+                acquisition_groups=len(levels), groups_fitted=int(supported.sum()),
+                group_offsets_percent=dict(zip(levels, offsets.tolist())),
+                group_supported=dict(zip(levels, supported.tolist())),
+                detector_rms_percent=float(detector[valid].std()), defocus_rms_percent=float(focus[valid].std()),
+                group_rms_percent=float(by_group[valid].std()), detector_split_correlation=None,
+                rms_percent=float(pct.std()), raw_at_bound_fraction=float((abs(centered[valid]) >= grid[-1]-1e-8).mean()),
+                at_bound_fraction=float((abs(pct[valid]) >= grid[-1]-1e-8).mean()))
+    if not nfit:
+        info["reason"] = "No informative detector scale profiles. Retained unit scales."
+    if folds is not None:
+        a, b = (solve(s) for s in folds)
+        aa, bb = (X[valid, :5] @ z[0][:5] for z in (a, b))
+        if min(aa.std(), bb.std()) > 1e-10:
+            info["detector_split_correlation"] = float(np.corrcoef(aa, bb)[0, 1])
+        info["detector_split_rms_difference_percent"] = float(np.sqrt(np.mean((aa-bb)**2)))
+        if include_defocus:
+            info["defocus_slopes_split"] = [float(z[0][5]) for z in (a, b)]
+        common = a[2] & b[2]
+        info["group_split_percent"] = {k: [float(a[1][i]), float(b[1][i])]
+                                       for i, k in enumerate(levels) if common[i]}
+    return pct, info
+
+
+def _scale_limit_policy(grid, values, eligible, policy, *, raw=None):
+    """Freeze censored estimates at unit scale, also after re-centering the retained rows."""
+    import numpy as np
+
+    if policy not in ("apply", "keep-input"):
+        raise ValueError("Unknown scale limit policy")
+    bound = grid[-1]
+    allowed = np.asarray(eligible, dtype=bool)
+    hit = allowed & (np.abs(values) >= bound - 1e-8)
+    if raw is not None:
+        hit |= allowed & (np.abs(raw) >= bound - 1e-8)
+    if policy == "apply" or not hit.any():
+        return values, hit
+    retained = allowed & ~hit
+    result = np.zeros_like(values)
+    while retained.any():
+        x = values[retained]
+        x = x - x.mean()
+        boundary = np.abs(x) >= bound - 1e-8
+        if not boundary.any():
+            result[retained] = x
+            break
+        rows = np.flatnonzero(retained)[boundary]
+        hit[rows] = True
+        retained[rows] = False
+    return result, hit
+
+
 def fit_isotropic_profiles(grid, training, micrograph_ids, defocus_A, xy, mode, prior_percent,
-                           *, min_particles=2, training_folds=None):
+                           *, min_particles=2, training_folds=None, acquisition_labels=None,
+                           detector_defocus=False, limit_policy="apply", limit_mask=None):
     """Return relative 100*log(m) by input row plus compact JSON-safe diagnostics.
 
     The grid is symmetric and uniformly spaced, with zero at its middle. The
@@ -1756,8 +2086,14 @@ def fit_isotropic_profiles(grid, training, micrograph_ids, defocus_A, xy, mode, 
     if (ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu" or np.any(ids < 0)
             or scores.shape != (len(ids), len(grid)) or scores.dtype.kind not in "fiu"):
         raise ValueError("Isotropic profiles require one curve and an integer micrograph UID per particle")
-    if mode not in ("defocus", "position", "micrograph", "particle", "combined"):
+    if mode not in ("defocus", "position", "micrograph", "particle", "combined", "detector"):
         raise ValueError("Unknown isotropic magnification mode")
+    if limit_policy not in ("apply", "keep-input"):
+        raise ValueError("Unknown scale limit policy")
+    if limit_mask is not None:
+        if not isinstance(limit_mask, np.ndarray) or limit_mask.dtype.kind != "b" or limit_mask.shape != ids.shape:
+            raise ValueError("Expected a boolean limit mask with one entry per particle")
+        limit_mask.fill(False)
     if not isinstance(min_particles, (int, np.integer)) or min_particles < 1:
         raise ValueError("Isotropic magnification requires a positive minimum particle count")
     if prior_percent != "auto":
@@ -1772,8 +2108,36 @@ def fit_isotropic_profiles(grid, training, micrograph_ids, defocus_A, xy, mode, 
                        prior_percent=prior_percent, effective_prior_percent=None, split_peak_correlation=None,
                        split_noise_percent=None, raw_at_bound_fraction=0., at_bound_fraction=0.,
                        rms_percent=0., coefficients=[], coefficient_names=[])
-    if mode == "combined":
-        return _combined_isotropic(grid, scores, ids, xy, prior_percent, min_particles, training_folds, diagnostics)
+    diagnostics.update(limit_policy=limit_policy, limit_hits=0, limit_kept_input=0)
+    def finish(values, eligible, peaks=None):
+        applied, hit = _scale_limit_policy(grid, values, eligible, limit_policy, raw=peaks)
+        if limit_mask is not None:
+            limit_mask[:] = hit
+        diagnostics["limit_hits"] = int(hit.sum())
+        if limit_policy == "keep-input" and hit.any():
+            diagnostics.update(limit_kept_input=int(hit.sum()), at_bound_fraction=0.,
+                               rms_percent=float(np.sqrt(np.mean(applied**2))))
+            if mode == "combined":
+                # Use the same denominator as the plot, including the rows restored to unit scale.
+                sizes = np.bincount(idx, weights=eligible)
+                means = np.bincount(idx, weights=applied) / sizes.clip(min=1)
+                shared = means[idx[eligible]]
+                diagnostics.update(micrograph_rms_percent=float(np.linalg.norm(shared) / np.sqrt(len(ids))),
+                                   detector_rms_percent=float(np.linalg.norm(applied[eligible] - shared) /
+                                                              np.sqrt(len(ids))))
+        return applied, diagnostics
+    if mode in ("combined", "detector"):
+        if mode == "detector":
+            fitted, diagnostics = _detector_isotropic(grid, scores, ids, xy, defocus_A, acquisition_labels,
+                                                       detector_defocus, training_folds, diagnostics)
+        else:
+            fitted, diagnostics = _combined_isotropic(grid, scores, ids, xy, prior_percent, min_particles,
+                                                      training_folds, diagnostics)
+        valid = np.isfinite(xy).all(1) & ((np.asarray(xy) >= 0) & (np.asarray(xy) <= 1)).all(1)
+        if mode == "combined" and limit_policy == "keep-input":
+            idx = np.unique(ids, return_inverse=True)[1].ravel()
+            valid &= _combined_pool(scores, idx, valid & good, min_particles)[2][idx]
+        return finish(fitted, valid)
     result = np.zeros(len(ids))
     if not good.any():
         diagnostics["reason"] = "No informative isotropic scale profiles."
@@ -1849,7 +2213,9 @@ def fit_isotropic_profiles(grid, training, micrograph_ids, defocus_A, xy, mode, 
     result = fitted[inverse] if mode in ("micrograph", "defocus") else fitted
     diagnostics["rms_percent"] = float(np.sqrt(np.mean(result**2)))
     diagnostics["at_bound_fraction"] = float(np.mean(np.abs(fitted[live]) >= grid[-1] - 1e-8))
-    return result, diagnostics
+    if mode in ("micrograph", "defocus"):
+        return finish(result, live[inverse], raw[inverse] if mode == "micrograph" else None)
+    return finish(result, live, raw if mode == "particle" else None)
 
 
 def _edge_noise_stats(image):
@@ -2319,7 +2685,37 @@ def plot_isotropic_mag(grid, scores, pct, gains, defocus, xy, diagnostics, seed,
     a.hist(applied, bins=bins, histtype="step", color="#087e93", linewidth=2., label="Applied")
     a.legend(frameon=False, fontsize=9)
     _format_axis(a, f"Particle RMS {diagnostics['rms_percent']:.3f}%", "Log magnification (%)", unit)
-    if diagnostics["mode"] == "combined":
+    if diagnostics["mode"] == "detector":
+        beta = np.asarray(diagnostics["coefficients"])
+        offsets = {k: v for k, v in diagnostics["group_offsets_percent"].items()
+                   if diagnostics["group_supported"][k]}
+        split = diagnostics.get("group_split_percent", {})
+        if offsets:
+            labels = sorted(offsets, key=offsets.get)
+            x = np.arange(1, len(labels)+1)
+            b.axhline(0, color=INK, lw=.8)
+            for j, color in enumerate(("#ee9339", "#748bb0")):
+                vals = [split.get(k, [np.nan]*2)[j] for k in labels]
+                b.scatter(x, vals, s=12, color=color, label=f"Split {'AB'[j]}", alpha=.8)
+            b.plot(x, [offsets[k] for k in labels], color="#087e93", label="Fit", lw=1.8)
+            b.legend(frameon=False, fontsize=8)
+            _format_axis(b, f"Fitted offsets · RMS {diagnostics['group_rms_percent']:.3f}%",
+                         "Groups sorted by offset", "Log magnification (%)")
+        else:
+            ok = np.isfinite(xy).all(1) & ((xy >= 0) & (xy <= 1)).all(1)
+            b.hexbin(defocus[ok]/1e4, pct[ok], gridsize=36, mincnt=1, bins="log", cmap="viridis")
+            _format_axis(b, "Applied scale vs. input", "Particle defocus (µm)", "Log magnification (%)")
+        x, y = np.meshgrid(np.linspace(-.5,.5,120), np.linspace(-.5,.5,120))
+        field = np.stack([x,y,x*x,x*y,y*y], axis=-1) - np.asarray(diagnostics["feature_means"][:5])
+        field = field @ beta[:5]
+        lim = max(1e-6, float(np.max(np.abs(field))))
+        image = c.imshow(field, extent=(0,1,1,0), aspect="auto", vmin=-lim, vmax=lim, cmap="RdBu_r")
+        figure.colorbar(image, ax=c, label="XY contribution (%)")
+        title = f"Fitted XY · RMS {diagnostics['detector_rms_percent']:.3f}%"
+        if diagnostics["detector_defocus"]:
+            title += f" · slope {beta[5]:+.3f}%/µm"
+        _format_axis(c, title, "X fraction", "Y fraction")
+    elif diagnostics["mode"] == "combined":
         xy = np.asarray(xy)
         inverse = np.unique(micrograph_ids, return_inverse=True)[1].ravel()
         ok = np.isfinite(xy).all(axis=1) & ((xy >= 0) & (xy <= 1)).all(axis=1)
@@ -2367,7 +2763,7 @@ def plot_isotropic_mag(grid, scores, pct, gains, defocus, xy, diagnostics, seed,
         c.invert_yaxis()
         figure.colorbar(points, ax=c, label="Mean log magnification (%)")
         _format_axis(c, "Detector field", "X fraction", "Y fraction")
-    elif diagnostics["mode"] != "combined":
+    elif diagnostics["mode"] not in ("combined", "detector"):
         if len(applied) < 1000:
             c.scatter(defocus / 1e4, applied, s=12, color="#087e93", alpha=.65)
         else:
@@ -2384,6 +2780,10 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
     import numpy as np
 
     count = len(derived)
+    detector_mode = args.isotropic_mag == "detector"
+    labels, coverage = getattr(args, "_detector_groups", (None, None))
+    if detector_mode and labels is None:
+        labels, coverage = prepare_detector_groups(args, arrays, micrographs, args.project_dir, job=job)
     bound = args.isotropic_max_percent
     steps = max(1, math.ceil(bound / args.isotropic_step_percent))
     grid = np.linspace(-bound, bound, 2 * steps + 1)
@@ -2398,6 +2798,10 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
         print_progress("Fitting one offset per micrograph plus a common quadratic detector field. "
                        "Each micrograph's field averages to zero over its picks. Biological differences "
                        "that track exposure or position can also affect the estimates.", job)
+    elif detector_mode:
+        print_progress("Fitting one shared quadratic XY field. Mean defocus trend "
+                       f"{'on' if args.detector_defocus else 'off'}, acquisition offsets {args.acquisition_groups}. "
+                       "No independent particle, micrograph or time term.", job)
     start = last = time.monotonic()
     poll = _ctf_status_poll(job)
     masks = {}
@@ -2425,10 +2829,15 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
         raise ValueError("Nonfinite scale correlations. Check image and reference values.")
     xy = np.column_stack([arrays[k] for k in XY_FIELDS[:2]]) if set(XY_FIELDS[:2]) <= arrays.keys() else None
     df = .5 * (arrays[CTF_FIELDS[0]].astype(float) + arrays[CTF_FIELDS[1]])
+    limit_hits = np.zeros(count, dtype=bool)
     pct, info = fit_isotropic_profiles(grid, scores[:, 0], arrays["location/micrograph_uid"], df, xy,
                                         args.isotropic_mag, args.isotropic_prior_percent,
                                         min_particles=args.min_micrograph_particles,
+                                        acquisition_labels=labels, detector_defocus=args.detector_defocus,
+                                        limit_policy=args.isotropic_limit, limit_mask=limit_hits,
                                         training_folds=(scores[:, 1], scores[:, 2]))
+    if detector_mode:
+        info.update(acquisition_source=args.acquisition_groups, grouping=coverage)
     m = np.exp(.01 * pct)
     delta = _scale_holdout_change(grid, scores[:, 3], pct)
     if not np.isfinite(m).all() or abs(pct.mean()) > 1e-7 or np.max(np.abs(pct)) > bound + 1e-7:
@@ -2445,8 +2854,14 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
         report[key] = dict(micrograph_uid=int(key), particles=len(rows), isotropic_model=args.isotropic_mag,
                            isotropic_mean_log_percent=float(pct[rows].mean()),
                            isotropic_sd_log_percent=float(pct[rows].std()),
+                           isotropic_limit_hits=int(limit_hits[rows].sum()),
                            isotropic_rebase_mean_A=float(np.mean(df[rows] * (1 / m[rows]**2 - 1))),
                            isotropic_held_out_corr_change=float(delta[rows].mean()))
+        if detector_mode:
+            label = labels[int(key)]
+            report[key].update(acquisition_group=label or "",
+                               acquisition_group_fitted=info["group_supported"].get(label, False),
+                               acquisition_offset_percent=info["group_offsets_percent"].get(label, 0.))
     gains = np.array([row["isotropic_held_out_corr_change"] for row in report.values()])
     info.update(particles=count, micrographs=len(micrographs), grid_log_percent=grid.tolist(),
                 geometric_mean=float(np.exp(np.log(m).mean())), held_out_corr_change=float(delta.mean()),
@@ -2460,6 +2875,25 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
                    f"{info['raw_at_bound_fraction']:.1%} and {info['at_bound_fraction']:.1%}. "
                    f"Mean estimated change on withheld shells {delta.mean():+.6f} before residual CTF fitting.", job)
     combined = args.isotropic_mag == "combined"
+    print_progress(f"Scale limit policy {args.isotropic_limit}. {info['limit_hits']:,} particles at the limit, "
+                   f"{info['limit_kept_input']:,} kept at input scale.", job)
+    if detector_mode:
+        print_progress(f"Fitted detector RMS {info['detector_rms_percent']:.4f}%, acquisition offset RMS "
+                       f"{info['group_rms_percent']:.4f}%, defocus contribution RMS {info['defocus_rms_percent']:.4f}%. "
+                       f"Fitted {info['groups_fitted']}/{info['acquisition_groups']} group offsets. "
+                       f"{info['invalid_xy']:,} particles with invalid positions retained input scale.", job)
+        if info["groups_fitted"] < info["acquisition_groups"]:
+            print_progress("Groups without enough informative micrographs use only the common model. "
+                           "See acquisition_group_fitted in the micrograph report.", job)
+        if info["detector_split_correlation"] is not None:
+            print_progress(f"Detector field split correlation {info['detector_split_correlation']:.5f}.", job)
+        if args.detector_defocus:
+            sa, sb = info["defocus_slopes_split"]
+            print_progress(f"Defocus slope {info['coefficients'][-1]:+.5g}% per µm. "
+                           f"Training splits {sa:+.5g} and {sb:+.5g}% per µm.", job)
+        if info["design_rank"] < len(info["coefficient_names"]) or not info["converged"]:
+            print_progress(f"Detector fit rank {info['design_rank']}/{len(info['coefficient_names'])}, "
+                           f"converged {info['converged']}. Check coordinate and defocus coverage.", job)
     if combined:
         print_progress(f"Used {info['supported_units']:,}/{len(micrographs):,} micrographs. "
                        f"Applied RMS from micrographs {info['micrograph_rms_percent']:.4f}% and "
@@ -2496,7 +2930,7 @@ def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader,
             job.upload(summary.name, summary)
             factors = summary.with_suffix(".npz")
             np.savez(factors, uid=arrays["uid"].astype(np.uint64), magnification=m,
-                     log_percent=pct, held_out_corr_change=delta.astype(np.float32))
+                     log_percent=pct, held_out_corr_change=delta.astype(np.float32), limit_hit=limit_hits)
             job.upload(factors.name, factors)
         figure = plot_isotropic_mag(grid, scores, pct, gains, df, xy, info, args.seed,
                                     arrays["location/micrograph_uid"], args.min_micrograph_particles)
@@ -2639,6 +3073,9 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
     import numpy as np
 
     isotropic_angles = validate_defocus_metadata(particles, job)
+    if getattr(args, "isotropic_mag", "off") == "detector" and not hasattr(args, "_detector_groups"):
+        movies = job.load_input("acquisition_movies") if args.acquisition_movies else None
+        args._detector_groups = prepare_detector_groups(args, particles, micrographs, directory, movies=movies, job=job)
     paths, pixel, mask = geometry
     print_progress(f"Preparing both half-maps on {args.device}", job)
     mask_message = (f"Applying {args.mask_slot or 'mask_refine'} {mask} to both half-maps for projection and FSC weighting."
@@ -3664,7 +4101,7 @@ def select_refinement_rows(args, particles, job=None):
         raise ValueError("The requested sibling restraint requires sym_expand/src_uid and sym_expand/idx")
     if args.spatial_prior == "xy" and not set(XY_FIELDS) <= fields:
         raise ValueError("The XY spatial prior requires micrograph shape, pixel size and fractional X/Y positions")
-    if getattr(args, "isotropic_mag", "off") in ("position", "combined") and not set(XY_FIELDS[:2]) <= fields:
+    if getattr(args, "isotropic_mag", "off") in ("position", "combined", "detector") and not set(XY_FIELDS[:2]) <= fields:
         raise ValueError("Position-dependent magnification requires fractional X/Y pick coordinates")
     if args.spatial_prior == "filament" and (FILAMENT_FIELD not in fields or (
         TRACK_FIELD not in fields and not set(XY_FIELDS) <= fields
@@ -3768,10 +4205,16 @@ def run(args):
     particle_job, particle_group, particle_slots = particle
     volume_job, volume_group, volume_slots = volume
     geometry = volume_geometry(volume_job, volume_group, volume_slots, directory, not args.no_mask, args.mask_slot)
+    movie_source = source_group(project, args.acquisition_movies, *MOVIE_OUTPUT) if args.acquisition_movies else None
+    if movie_source:
+        args.acquisition_movies = f"{movie_source[0].uid}:{movie_source[1]}"
     if args.dry_run:
         if particles is None:
             particles = particle_job.load_output(particle_group)
         particles, micrographs = select_refinement_rows(args, particles)
+        if movie_source:
+            movies = movie_source[0].load_output(movie_source[1], slots=["movie_blob"])
+            args._detector_groups = prepare_detector_groups(args, particles, micrographs, directory, movies=movies)
         with ctf_compute_settings(cs, args) as fit_args:
             _, report = refine_particles(fit_args, particles, micrographs, directory, geometry)
         write_report(args.report, report)
@@ -3801,6 +4244,11 @@ def run(args):
                       slots=[{"name": name, "dtype": "blob"} for name in reference_slots])
         job.connect("input_particles", particle_job.uid, particle_group)
         job.connect("input_volume", volume_job.uid, volume_group)
+        if movie_source:
+            movie_job, movie_group, slots = movie_source
+            job.add_input(type="exposure", name="acquisition_movies", min=1, max=1,
+                          slots=[{"name": "movie_blob", "dtype": slots["movie_blob"]}])
+            job.connect("acquisition_movies", movie_job.uid, movie_group)
         if exposure_source is not None:
             exposure_job, group, slots = exposure_source
             job.add_input(type="exposure", name="plot_micrographs", min=1, max=1,
@@ -4134,7 +4582,7 @@ def _run_ctf_worker(settings_fd, acknowledgement_fd):
                 config = json.load(handoff)
             args = argparse.Namespace(**config["settings"], supplied=frozenset(config["supplied"]),
                                       interactive=False, dry_run=False)
-            for name in ("instance_info", "project_dir", "report"):
+            for name in ("instance_info", "project_dir", "report", "acquisition_csv"):
                 value = getattr(args, name)
                 if value is not None:
                     setattr(args, name, Path(value))

@@ -52,11 +52,17 @@ python3 cs_refine_ctf.py P1 W2 --particles J100 --astigmatism fixed --max-microg
 | --- | --- |
 | `micrograph` | One scale per micrograph |
 | `defocus` | Linear trend with micrograph mean defocus |
-| `position` | Shared quadratic trend across the detector |
-| `combined` | Micrograph offsets plus the detector trend |
+| `detector` | One quadratic XY field across the dataset, optionally with defocus and group offsets |
+| `position` | Quadratic XY field centered separately on each micrograph |
+| `combined` | The `position` model plus a fitted offset per micrograph |
 | `particle` | One scale per particle |
 
-Search defaults are ±1% in 0.2% steps for `particle` and `combined`, otherwise ±0.5% in 0.1% steps. Particle scale can absorb conformational changes. Check for differences between molecular states.
+For `detector`, add `--detector-defocus` for a linear trend with micrograph mean defocus. Group offsets default to off.
+
+- `--acquisition-groups leginon` reads grid squares from filenames. `epu` needs an explicit `GridSquare_<id>` in the path. Use `--acquisition-movies J1` to check original movie paths.
+- For SerialEM or flattened paths, use `--acquisition-csv groups.csv` with `micrograph_uid,group` columns. Use `--acquisition-groups exposure` if CryoSPARC CTF exposure groups already match the intended groups.
+
+Search defaults are ±1% in 0.2% steps for `detector`, `combined` and `particle`, otherwise ±0.5% in 0.1% steps. `--isotropic-limit keep-input` keeps the input scale when a particle or pooled micrograph peak reaches the limit. For shared models it checks the predicted scale. The default applies the bounded estimate. Particle scale can absorb real conformational changes.
 
 Stacks default to float16 and matched noise padding. Override with `--isotropic-stack-precision float32` or `--isotropic-padding zero`.
 
