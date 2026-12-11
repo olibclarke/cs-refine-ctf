@@ -1,18 +1,65 @@
 # cs-refine-ctf
-Fit defocus and astigmatism per particle or per micrograph against matching half-maps. Options include filament (spatial prior for per-segment defocus) and symmetry-copy restraints, Ewald-sphere curvature, and dataset-wide anisotropic magnification.
 
-### Run
+[cs_refine_ctf.py](cs_refine_ctf.py) refines CTFs against CryoSPARC half-maps. Defaults are **per-particle defocus** (±400 Å), **per-micrograph astigmatism**, no spatial smoothing and no magnification refinement.
 
-Use Python 3.10+ on Linux or macOS with project file access. Install PyTorch, NumPy, SciPy, mrcfile, Matplotlib ≥3.6, and cryosparc-tools matching your server. CUDA requires a registered Linux worker and a compatible PyTorch build (tested on an RTX 6000 Ada with CryoSPARC 5.13). For CPU, use `--interactive --device cpu`. [PyTorch installation](https://pytorch.org/get-started/locally/)
+## Run
+
+Use Python 3.10+ on Linux or macOS with access to the project files. Install [PyTorch](https://pytorch.org/get-started/locally/), NumPy, SciPy, mrcfile, Matplotlib ≥3.6 and cryosparc-tools matching your server.
 
 ```bash
-python3 -m cryosparc.tools login   # or use ~/instance_info.json
-python3 cs_refine_ctf.py             # guided setup
-python3 cs_refine_ctf.py --help      # scripted options
+python3 -m cryosparc.tools login  # or use ~/instance_info.json
+python3 cs_refine_ctf.py         # guided setup, b to go back
+python3 cs_refine_ctf.py --help  # all options
 ```
 
-Choose aligned particles, half-maps, and a reference mask (default `mask_refine` when available). Once the running job ID appears, you can close the terminal. The External job publishes refined `particles`, `ctf_micrographs.csv`, and diagnostic plots.
+Choose aligned particles and matching half-maps (`--volume J123` for a separate reference). Use a registered Linux worker for automatic GPU selection or `--interactive --device cpu` for CPU.
 
-### References
+You can close the terminal once the External job is running. It publishes `particles` for reconstruction or refinement, saves `ctf_micrographs.csv` and logs correction plots, micrograph overlays and fit reliability.
 
-The script runs in [CryoSPARC](https://doi.org/10.1038/nmeth.4169). Earlier reference-based CTF and optics methods used for guidance include [RELION 3](https://doi.org/10.7554/eLife.42166), [RELION 3.1](https://doi.org/10.1107/S2052252520000081), [Frealign](https://doi.org/10.1016/bs.mie.2016.04.013), [cisTEM](https://doi.org/10.7554/eLife.35383), and [JSPR](https://doi.org/10.1016/j.pbiomolbio.2020.05.006).
+## CTF options
+
+Set `--defocus` and `--astigmatism` independently to `particle`, `micrograph` or `fixed`. A micrograph fit adds a shared correction, preserving existing particle differences.
+
+To refine defocus alone and publish only a 20-micrograph subset, substitute your own IDs below.
+
+```bash
+python3 cs_refine_ctf.py P1 W2 --particles J100 --astigmatism fixed --max-micrographs 20
+```
+
+| Option | Use |
+| --- | --- |
+| `--defocus-range-A 200` | Search ±200 Å around each input. Add `--defocus-max-range-A 800` for adaptive search up to ±800 Å. |
+| `--astigmatism particle` | Restrain particle corrections toward the micrograph fit (75 Å). Use `--astigmatism-prior-A auto` to tune the width. |
+| `--mask-slot mask_fsc` | Select the FSC mask. Scripted runs use `mask_refine` if available, otherwise no mask. |
+| `--ewald-sign +1` or `-1` | Enable Ewald curvature. Match the reconstruction sign. |
+| `--retry-compact-outliers` | Retry poor fits after temporarily replacing compact contaminants such as gold with noise. |
+| `--fourier-outlier-power 25` | Reject diffraction spots above 25× local power. For rings, use `--exclude-band-A` with two spacings in Å. |
+| `--dry-run --report fit.csv` | Calculate a report without creating a job. |
+
+### Per-particle defocus restraints
+
+- `--spatial-prior xy` favors similar heights for neighbors on smooth supports such as graphene.
+- `--spatial-prior filament` fits a smooth height profile along each filament. Outliers can start outside the initial range. `auto` adds XY smoothing for other particles.
+- `--subparticle-prior-A auto` tunes how tightly symmetry copies share a correction while allowing different starting defoci. Set a width in Å or use `off`.
+
+## Magnification
+
+`--global-anisomag` applies one fitted anisotropic magnification matrix to all exposure groups. For magnification alone, add `--defocus fixed --astigmatism fixed`.
+
+**Experimental isotropic magnification** writes new stacks at the original box and pixel size, with updated shifts and defoci. Allow extra disk space.
+
+| `--isotropic-mag` | Relative scale model |
+| --- | --- |
+| `micrograph` | One scale per micrograph |
+| `defocus` | Linear trend with micrograph mean defocus |
+| `position` | Shared quadratic trend across the detector |
+| `combined` | Micrograph offsets plus the detector trend |
+| `particle` | One scale per particle |
+
+Search defaults are ±1% in 0.2% steps for `particle` and `combined`, otherwise ±0.5% in 0.1% steps. Particle scale can absorb conformational changes. Check for differences between molecular states.
+
+Stacks default to float16 and matched noise padding. Override with `--isotropic-stack-precision float32` or `--isotropic-padding zero`.
+
+## References
+
+[CryoSPARC](https://doi.org/10.1038/nmeth.4169) · [RELION 3](https://doi.org/10.7554/eLife.42166) · [RELION 3.1](https://doi.org/10.1107/S2052252520000081) · [Frealign](https://doi.org/10.1016/bs.mie.2016.04.013) · [cisTEM](https://doi.org/10.7554/eLife.35383) · [JSPR](https://doi.org/10.1016/j.pbiomolbio.2020.05.006) · [Liu et al. on isotropic magnification](https://doi.org/10.1016/j.str.2015.12.006).

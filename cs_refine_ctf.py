@@ -99,6 +99,19 @@ def uid(value, prefix):
     return f"{prefix}{int(value)}"
 
 
+DEFAULT_ISOTROPIC_PRECISION = "float16"
+DEFAULT_ISOTROPIC_PADDING = "matched"
+
+
+def _isotropic_search_defaults(args):
+    """Apply model-specific defaults after either the CLI or the chooser selects the model."""
+    width, step = (1., .2) if args.isotropic_mag in ("particle", "combined") else (.5, .1)
+    if "isotropic_max_percent" not in args.supplied:
+        args.isotropic_max_percent = width
+    if "isotropic_step_percent" not in args.supplied:
+        args.isotropic_step_percent = step
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Refine CryoSPARC particle CTFs against aligned half-maps. "
@@ -142,6 +155,28 @@ def build_parser():
                         help="Micrographs sampled for the shared magnification fit and validation (default 96, 0 uses all)")
     parser.add_argument("--anisomag-max-percent", type=positive, default=3., metavar="PERCENT",
                         help="Maximum principal log stretch in percent relative to isotropy (default 3)")
+    scale = parser.add_argument_group(
+        "Experimental isotropic magnification",
+        "Off by default. Publishing writes resampled stacks at the original pixel size and box size. "
+        "For magnification alone, add --defocus fixed --astigmatism fixed.",
+    )
+    scale.add_argument("--isotropic-mag", choices=("off", "defocus", "position", "micrograph", "particle", "combined"),
+                       default="off", help="Use particle for individual scales or combined for micrograph offsets "
+                                           "plus a shared quadratic detector field. Particle scales can absorb "
+                                           "real structural differences.")
+    scale.add_argument("--isotropic-max-percent", type=positive,
+                       help="Search half-width in log percent (default 1 for particle or combined, 0.5 otherwise)")
+    scale.add_argument("--isotropic-step-percent", type=positive,
+                       help="Maximum spacing in log percent (default 0.2 for particle or combined, 0.1 otherwise)")
+    scale.add_argument("--isotropic-prior-percent", type=astigmatism_prior, default="auto", metavar="PERCENT|auto",
+                       help="Particle or micrograph restraint width in log percent (default auto, 0 disables). "
+                            "In combined mode this applies to the micrograph offsets only")
+    scale.add_argument("--isotropic-stack-precision", choices=("float16", "float32"),
+                       default=DEFAULT_ISOTROPIC_PRECISION,
+                       help="Corrected stack storage precision (default %(default)s)")
+    scale.add_argument("--isotropic-padding", choices=("matched", "zero"), default=DEFAULT_ISOTROPIC_PADDING,
+                       help="Outside the source box use noise matched to each particle's background "
+                            "(default) or zero. Only affects the exported stacks.")
     parser.add_argument("--defocus-range-A", type=positive, default=400.0, metavar="HALF_WIDTH",
                         help="Search ±HALF_WIDTH Å about each incoming mean defocus (default ±400). "
                              "Adaptive search or robust filament starts can extend this window.")
@@ -180,7 +215,8 @@ def build_parser():
                         help="Minimum particles for a shared fit and for micrographs selected by --max-micrographs")
     parser.add_argument("--max-micrographs", type=positive_int,
                         help="Test on a random subset of complete micrographs and emit only their particles")
-    parser.add_argument("--seed", type=nonnegative_int, default=0, help="Seed for micrograph sampling and diagnostic examples")
+    parser.add_argument("--seed", type=nonnegative_int, default=0,
+                        help="Seed for micrograph sampling, diagnostic examples and particle padding")
     parser.add_argument("--micrograph-plots", type=nonnegative_int, default=3, metavar="N",
                         help="Number of randomly sampled micrographs to overlay in the External job log (0 disables)")
     parser.add_argument("--impact-micrographs", type=nonnegative_int, default=32, metavar="N",
@@ -210,6 +246,7 @@ def parse_args(argv=None):
     args.converters = {action.dest: action.type for action in parser._actions if action.type is not None}
     for name in set(destinations) - args.supplied:
         setattr(args, name, parser.get_default(name))
+    _isotropic_search_defaults(args)
     if args.instance_info is None:
         default_info = Path.home() / "instance_info.json"
         if default_info.exists():
@@ -261,8 +298,14 @@ def validate_args(args):
         raise ValueError("a symmetry-sibling prior requires --defocus particle")
     if args.astigmatism_prior_A == "auto" and args.astigmatism != "particle":
         raise ValueError("--astigmatism-prior-A auto requires particle astigmatism")
-    if args.defocus == args.astigmatism == "fixed" and not args.global_anisomag:
-        raise ValueError("select a fit scope for defocus or astigmatism, or enable --global-anisomag")
+    if args.defocus == args.astigmatism == "fixed" and not args.global_anisomag and args.isotropic_mag == "off":
+        raise ValueError("select defocus, astigmatism, --global-anisomag or --isotropic-mag")
+    if args.isotropic_mag == "off" and any(k.startswith("isotropic_") and k != "isotropic_mag" for k in args.supplied):
+        raise ValueError("isotropic search and stack options require --isotropic-mag")
+    if "isotropic_prior_percent" in args.supplied and args.isotropic_mag not in ("micrograph", "particle", "combined"):
+        raise ValueError("--isotropic-prior-percent requires --isotropic-mag micrograph, particle or combined")
+    if args.isotropic_max_percent > 10 or args.isotropic_max_percent / args.isotropic_step_percent > 50:
+        raise ValueError("Use an isotropic half-width up to 10% and at most 50 steps per side")
     if args.fourier_outlier_power is not None and args.fourier_outlier_power <= 1:
         raise ValueError("--fourier-outlier-power must be greater than one")
     if any(a == b for a, b in args.exclude_band_A or ()):
@@ -507,11 +550,14 @@ def choose_fit_parameters(args):
         astigmatism = [level for level in astigmatism if level == args.astigmatism]
 
     mag_only = "anisotropic magnification only"
+    iso_only = "isotropic magnification only"
     targets = {"defocus": (True, False), "astigmatism": (False, True), "both": (True, True), mag_only: (False, False)}
+    if "isotropic_mag" not in args.supplied or args.isotropic_mag != "off":
+        targets[iso_only] = (False, False)
+    if args.isotropic_mag != "off" or ("global_anisomag" in args.supplied and not args.global_anisomag):
+        del targets[mag_only]
     fits = [(d, a) for d in defocus for a in astigmatism if not args.retry_compact_outliers or "particle" in (d, a)]
     enabled = {(d != "fixed", a != "fixed") for d, a in fits}
-    if "global_anisomag" in args.supplied and not args.global_anisomag:
-        enabled.discard((False, False))
     choices = [name for name, pair in targets.items() if pair in enabled]
     if not choices:
         validate_args(args)  # Report the specific conflicting flags.
@@ -519,15 +565,20 @@ def choose_fit_parameters(args):
     target = choices[0]
     if len(choices) > 1:
         # Prefer just the explicitly requested fit. With unconstrained CTF settings, retain the usual joint fit.
-        if args.global_anisomag and mag_only in choices:
+        if args.isotropic_mag != "off" and iso_only in choices:
+            target = iso_only
+        elif args.global_anisomag and mag_only in choices:
             target = mag_only
         elif "defocus" in choices and "astigmatism" in choices:
             target = "both"
-        target = choose_option("What would you like to refine?", [(name, "") for name in choices], target,
+        options = [(name, "Experimental · writes new stacks" if name == iso_only else "") for name in choices]
+        target = choose_option("What would you like to refine?", options, target,
                                aliases={"defocus and astigmatism": "both", "anisomag": mag_only,
                                         "anisotropic magnification": mag_only})
     if target == mag_only:
         args.global_anisomag = True
+    if target == iso_only and args.isotropic_mag == "off":
+        args.isotropic_mag = "micrograph"
 
     fits = [(d, a) for d, a in fits if (d != "fixed", a != "fixed") == targets[target]]
     for index, field in enumerate(("defocus", "astigmatism")):
@@ -546,6 +597,10 @@ def choose_fit_parameters(args):
 def guided_fit(args, particles, volume_slots, cs=None):
     import numpy as np
 
+    # A scale-specific flag requests the model chooser even if anisotropy
+    # was set separately. An explicit --isotropic-mag off remains binding.
+    if "isotropic_mag" not in args.supplied and any(k.startswith("isotropic_") for k in args.supplied):
+        args.isotropic_mag = "micrograph"
     choose_fit_parameters(args)
     if args.defocus != "fixed":
         prompt_setting(args, "defocus_range_A", "Maximum defocus change in initial search (± Å)",
@@ -555,9 +610,39 @@ def guided_fit(args, particles, volume_slots, cs=None):
             args.defocus_step_A = min(args.defocus_step_A, args.defocus_range_A)
         prompt_setting(args, "defocus_max_range_A", "Allow larger changes by adaptive search up to (± Å)",
                        blank="off", check=lambda value: value > args.defocus_range_A)
-    if "global_anisomag" not in args.supplied and not args.global_anisomag:
-        args.global_anisomag = prompt_yes("Refine one anisotropic magnification matrix for all exposure groups?")
     fields = set(particles.fields())
+    if "global_anisomag" not in args.supplied and not args.global_anisomag and args.isotropic_mag == "off":
+        if "isotropic_mag" in args.supplied:
+            args.global_anisomag = prompt_yes("Refine one anisotropic magnification matrix for all exposure groups?")
+        else:
+            optics = choose_option("Also refine magnification?", [
+                ("no", ""), ("anisotropic", "One matrix for all exposure groups"),
+                ("isotropic", "Experimental · writes new stacks"),
+                ("both", "Includes experimental isotropic scaling")], "no",
+                aliases={"n": "no", "y": "anisotropic", "yes": "anisotropic"})
+            args.global_anisomag = optics in ("anisotropic", "both")
+            if optics in ("isotropic", "both"):
+                args.isotropic_mag = "micrograph"
+    if args.isotropic_mag != "off":
+        print("Experimental isotropic magnification writes new stacks at the original box and pixel size.")
+        if "isotropic_mag" not in args.supplied:
+            models = [("micrograph", "One scale per micrograph"), ("particle", "One scale per particle")]
+            if "isotropic_prior_percent" not in args.supplied:
+                models.append(("defocus", "Linear trend with micrograph mean defocus"))
+            if set(XY_FIELDS[:2]) <= fields and "isotropic_prior_percent" not in args.supplied:
+                models.append(("position", "Quadratic trend across the detector"))
+            if set(XY_FIELDS[:2]) <= fields:
+                models.append(("combined", "One scale per micrograph plus a shared quadratic detector field"))
+            args.isotropic_mag = choose_option("Isotropic magnification model", models, args.isotropic_mag)
+        _isotropic_search_defaults(args)
+        if args.isotropic_mag == "particle":
+            print("Particle scale can absorb real structural differences. Check for variation between states.")
+        elif args.isotropic_mag == "combined":
+            print("Check whether molecular states cluster by micrograph or detector position.")
+        prompt_setting(args, "isotropic_max_percent", "Maximum scale change (± %)", check=lambda v: v <= 10)
+        if args.isotropic_mag in ("particle", "micrograph", "combined"):
+            label = "Micrograph scale restraint" if args.isotropic_mag == "combined" else "Scale restraint"
+            prompt_setting(args, "isotropic_prior_percent", label + " (auto, width in %, or 0 for none)")
     if args.defocus == "particle":
         has_xy = set(XY_FIELDS) <= fields
         has_filament = (FILAMENT_FIELD in fields and (TRACK_FIELD in fields or has_xy)
@@ -585,6 +670,17 @@ def guided_fit(args, particles, volume_slots, cs=None):
         args.dry_run = choose_option("Run type", (("publish", "Create a CryoSPARC External job"),
                                                   ("dry-run", "Fit and write a local report")), "publish") == "dry-run"
     if prompt_yes("Change advanced fit or output settings?"):
+        if args.isotropic_mag != "off":
+            prompt_setting(args, "isotropic_step_percent", "Scale search step (%)",
+                           check=lambda v: v >= args.isotropic_max_percent / 50)
+            if "isotropic_stack_precision" not in args.supplied and not args.dry_run:
+                args.isotropic_stack_precision = choose_option(
+                    "Stack precision", [("float16", "MRC mode 12"), ("float32", "MRC mode 2, twice the disk space")],
+                    args.isotropic_stack_precision)
+            if "isotropic_padding" not in args.supplied and not args.dry_run:
+                args.isotropic_padding = choose_option(
+                    "Particle edge padding", [("matched", "Noise matched to each particle's background"),
+                                              ("zero", "Use zeros outside the box")], args.isotropic_padding)
         if args.global_anisomag:
             prompt_setting(args, "anisomag_micrographs", "Micrographs for anisotropic magnification (0 uses all)")
             prompt_setting(args, "anisomag_max_percent", "Maximum principal log stretch in percent")
@@ -637,9 +733,11 @@ def guided_fit(args, particles, volume_slots, cs=None):
             if "particle" in (args.defocus, args.astigmatism) and "retry_compact_outliers" not in args.supplied:
                 args.retry_compact_outliers = prompt_yes("Retry poor particle fits with temporary compact-object noise replacement?")
         prompt_setting(args, "max_micrographs", "Sample at most this many complete micrographs", blank="all")
-        if args.max_micrographs is not None:
-            prompt_setting(args, "seed", "Micrograph sampling seed")
-        if args.max_micrographs is not None or "micrograph" in (args.defocus, args.astigmatism):
+        if args.max_micrographs is not None or (
+                not args.dry_run and args.isotropic_mag != "off" and args.isotropic_padding == "matched"):
+            prompt_setting(args, "seed", "Random seed for sampling, padding and diagnostics")
+        if (args.max_micrographs is not None or "micrograph" in (args.defocus, args.astigmatism)
+                or args.isotropic_mag == "combined"):
             prompt_setting(args, "min_micrograph_particles", "Minimum particles per eligible micrograph")
         if prompt_yes("Change the compute device or batch size?"):
             if cs is not None and "device" not in args.supplied:
@@ -816,7 +914,7 @@ def log_micrograph_overlays(args, job, particles, derived, groups, directory, re
 
     examples = []
     scopes = {int(row["micrograph_uid"]): (row["defocus_scope"], row["astigmatism_scope"]) for row in report}
-    global_optics = getattr(args, "global_anisomag", False)
+    global_optics = getattr(args, "global_anisomag", False) or getattr(args, "isotropic_mag", "off") != "off"
     def overlay_scope(scope):
         if global_optics:
             return "Magnification conversion" if scope == "fixed" else f"Magnification + {scope} fit"
@@ -1285,6 +1383,1130 @@ def report_row(micrograph, value, updated, shifts, invalid, edges, siblings, sco
     return row
 
 
+# Isotropic magnification models. Scale coordinates are 100 * log(diameter ratio).
+
+
+def _center_isotropic(values, weights, bound):
+    """Subtract one offset so the weighted geometric mean is one after clipping."""
+    import numpy as np
+
+    out = np.zeros(len(values), dtype=float)
+    used = weights > 0
+    if not used.any():
+        return out
+    x = np.asarray(values[used], dtype=float)
+    w = weights[used]
+    shift = float(np.average(x, weights=w))
+    if np.max(np.abs(x - shift)) > bound:
+        lo, hi = float(x.min() - bound), float(x.max() + bound)
+        for _ in range(55):
+            shift = .5 * (lo + hi)
+            if np.sum(w * np.clip(x - shift, -bound, bound)) > 0:
+                lo = shift
+            else:
+                hi = shift
+    out[used] = np.clip(x - shift, -bound, bound)
+    out[np.abs(out) < 1e-12] = 0.
+    return out
+
+
+def _isotropic_support(scores):
+    """A missing image, flat profile or wholly nonpositive contrast supplies no scale."""
+    import numpy as np
+
+    high = np.max(scores, axis=1)
+    low = np.min(scores, axis=1)
+    return np.isfinite(high) & np.isfinite(low) & (high > 0) & (high > low + 1e-10)
+
+
+def _isotropic_peaks(grid, scores):
+    """Refine sampled maxima with a local parabola, including one-sided edge fits."""
+    import numpy as np
+
+    n, steps = scores.shape
+    h = grid[1] - grid[0]
+    peak = np.empty(n)
+    stiffness = np.empty(n)
+    for start in range(0, n, 32768):
+        section = slice(start, start + 32768)
+        s = scores[section]
+        if not np.isfinite(s).all():
+            s = np.where(np.isfinite(s).all(axis=1)[:, None], s, 0.)
+        i = np.arange(len(s))
+        k = np.argmax(s, axis=1)
+        j = np.clip(k, 1, steps - 2)
+        a, b, c = (s[i, j + d].astype(float) for d in (-1, 0, 1))
+        curvature = (b - a) + (b - c)
+        dx = np.divide(.5 * (c - a), curvature, out=(k - j).astype(float), where=curvature > 0)
+        peak[section] = grid[j] + h * np.clip(dx, -1., 1.)
+        # At a monotone boundary local curvature can vanish even though
+        # the direction is well supported. Use the one-sided drop as a floor.
+        stiffness[section] = np.maximum(curvature, np.maximum(a, c) - b) / h**2
+    return np.clip(peak, grid[0], grid[-1]), np.maximum(stiffness, 0.)
+
+
+def _isotropic_pool(scores, inverse, group_count, *, live=None):
+    """Sum usable particle correlations without sorting or expanding the profile matrix."""
+    import numpy as np
+
+    if live is None:
+        live = _isotropic_support(scores)
+    counts = np.bincount(inverse[live], minlength=group_count)
+    pooled = np.empty((group_count, scores.shape[1]), dtype=float)
+    for j, column in enumerate(scores.T):
+        pooled[:, j] = np.bincount(inverse, weights=np.where(live, column, 0.), minlength=group_count)
+    return pooled, counts
+
+
+def _isotropic_shrink(grid, raw, stiffness, weights, folds, prior, diagnostics):
+    """Empirical Gaussian shrinkage from two disjoint internal training fits.
+
+    If a and b are independent noisy measurements of a latent log scale, their
+    covariance estimates the latent variance and E[(a-b)^2]/4 estimates the
+    noise variance of the pooled fit. Local curvature adjusts relative precision.
+    The split estimates are bounded and may share systematic errors, so these
+    are screening statistics rather than absolute optical uncertainties.
+    """
+    import math
+    import numpy as np
+
+    live = weights > 0
+    supported = stiffness[live & (stiffness > 0)]
+    typical = float(np.median(supported)) if supported.size else 1.
+    relative = np.clip(stiffness / typical, .05, 20.)
+    noise2 = signal2 = None
+    if folds is not None:
+        a, b, paired = folds
+        paired = live & paired
+        diagnostics["split_units"] = int(paired.sum())
+        if paired.sum() >= 2:
+            a, b = a[paired], b[paired]
+            a = a - a.mean()
+            b = b - b.mean()
+            covariance = float(np.mean(a * b))
+            denom = np.sqrt(np.mean(a*a) * np.mean(b*b))
+            if denom > 0:
+                diagnostics["split_peak_correlation"] = float(np.clip(covariance / denom, -1., 1.))
+            signal2 = max(0., covariance)
+            noise2 = float(np.mean(.25 * (a - b)**2 * relative[paired]))
+            diagnostics["split_noise_percent"] = math.sqrt(noise2)
+            diagnostics["split_signal_percent"] = math.sqrt(signal2)
+    if prior == 0:
+        return raw
+    if noise2 is None:
+        if prior == "auto":
+            diagnostics["reason"] = "Too few independently supported training profiles to estimate scale variation."
+            return np.zeros_like(raw)
+        # A single trial step is a conservative fallback for a requested
+        # manual width if the two training halves have too little support.
+        noise2 = float((grid[1] - grid[0])**2)
+        diagnostics["noise_fallback_percent"] = math.sqrt(noise2)
+    width = math.sqrt(signal2) if prior == "auto" else prior
+    diagnostics["effective_prior_percent"] = width
+    if width <= 0:
+        diagnostics["reason"] = "The training splits showed no positive covariance of relative scale."
+        return np.zeros_like(raw)
+    # Remove the common map-scale offset before any precision-dependent
+    # shrinkage, so weak and strong images cannot turn that offset into a trend.
+    centered = _center_isotropic(raw, weights, grid[-1])
+    return centered * (width / np.hypot(width, np.sqrt(noise2 / relative)))**2
+
+
+def _scale_curve_at(grid, y, at):
+    """Cubic Hermite interpolation with one-sided edge slopes. Exact for a parabola."""
+    import numpy as np
+
+    h, bound = grid[1] - grid[0], grid[-1]
+    middle = len(grid) // 2
+    v = np.clip(at, -bound, bound)
+    j = np.clip(np.floor(v / h).astype(np.intp) + middle, 0, len(grid) - 2)
+    i = np.arange(len(y))
+    b, c = y[i, j].astype(float), y[i, j + 1].astype(float)
+    a = y[i, np.maximum(j - 1, 0)].astype(float)
+    d = y[i, np.minimum(j + 2, len(grid) - 1)].astype(float)
+    r = c - b
+    db = np.where(j > 0, .5 * (c - a), 1.5 * r - .5 * (d - c))
+    dc = np.where(j < len(grid) - 2, .5 * (d - b), 1.5 * r - .5 * (b - a))
+    q, w = 3*r - 2*db - dc, db + dc - 2*r
+    t = (v - grid[j]) / h
+    gain = b - y[:, middle] + t * (db + t * (q + t*w))
+    slope = np.where(np.abs(at) <= bound, (db + t * (2*q + 3*t*w)) / h, 0.)
+    return gain, slope, -(2*q + 6*t*w) / h**2
+
+
+def _isotropic_field(grid, profiles, design, weights, diagnostics):
+    """Fit a low-dimensional scale field directly to the pooled correlation objective."""
+    import numpy as np
+    from scipy.optimize import minimize
+
+    scale = np.sqrt(np.average(design**2, axis=0, weights=weights))
+    useful = scale > 1e-12
+    diagnostics["coefficients"] = [0.] * design.shape[1]
+    if not useful.any():
+        diagnostics["reason"] = "No variation in the requested magnification predictors."
+        return np.zeros(design.shape[1])
+    # Whiten just the small design Gram matrix. Drop collinear directions,
+    # including those from nearly one-dimensional particle distributions.
+    X = design[:, useful] / scale[useful]
+    gram = X.T @ (weights[:, None] * X) / weights.sum()
+    eig, axes = np.linalg.eigh(gram)
+    keep = eig > eig.max() * 1e-9
+    transform = axes[:, keep] / np.sqrt(eig[keep])
+    X = X @ transform
+    diagnostics["design_rank"] = X.shape[1]
+    # Fit, then discard, a common map-scale offset. Otherwise variation in
+    # image contrast can convert a shared mismatch into a spurious slope.
+    X = np.column_stack((np.ones(len(X)), X))
+    bound = grid[-1]
+    def objective(params):
+        total, derivative = 0., np.zeros_like(params)
+        for start in range(0, len(X), 32768):
+            block = slice(start, start + 32768)
+            x = X[block]
+            gain, slope, _ = _scale_curve_at(grid, profiles[block], x @ params)
+            total += gain.sum()
+            derivative += x.T @ slope
+        factor = -1e6 / weights.sum()
+        return total * factor, derivative * factor
+
+    fit = minimize(objective, np.zeros(X.shape[1]), jac=True, method="L-BFGS-B",
+                   bounds=[(-bound, bound)] * X.shape[1], options={"maxiter": 35, "ftol": 1e-12})
+    coeff = np.zeros(len(scale))
+    if np.isfinite(fit.fun) and fit.fun < 0:
+        coeff[useful] = (transform @ fit.x[1:]) / scale[useful]
+        diagnostics["map_offset_percent"] = float(fit.x[0])
+    diagnostics["coefficients"] = coeff.tolist()
+    return coeff
+
+
+def _combined_pool(scores, inverse, usable, minimum):
+    """Reject exposures whose usable curves cancel to a flat sum, including roundoff."""
+    import numpy as np
+
+    pooled, count = _isotropic_pool(scores, inverse, int(inverse.max()) + 1, live=usable)
+    eps = np.finfo(scores.dtype).eps if scores.dtype.kind == "f" else 0.
+    ripple = 2. * eps * np.max(np.abs(pooled), axis=1)
+    supported = (count >= minimum) & _isotropic_support(pooled) & (np.ptp(pooled, axis=1) > ripple)
+    return pooled, count, supported
+
+
+def _combined_scale_solution(grid, scores, inverse, design, usable, minimum):
+    """Jointly maximize the training correlations over G offsets and at most five slopes.
+
+    The dense part is N by 5. Gathering offsets and reducing their gradients by
+    micrograph avoids an N by G design, even when G is in the tens of thousands.
+    """
+    import numpy as np
+    from scipy.optimize import minimize
+
+    pooled, count, supported = _combined_pool(scores, inverse, usable, minimum)
+    offsets, stiffness = np.zeros(len(count)), np.zeros(len(count))
+    coeff = np.zeros(design.shape[1])
+    if not supported.any():
+        return offsets, stiffness, coeff, supported, 0, 0, True
+    use = usable & supported[inverse]
+    groups, group = np.unique(inverse[use], return_inverse=True)
+    group = group.ravel()
+    profiles = scores[use]
+    size = count[groups]
+    x = design[use]
+    # Center again for this split's informative rows. Translate the intercepts
+    # back to the same coordinate convention for both splits after fitting.
+    means = np.stack([np.bincount(group, weights=v) / size for v in x.T], axis=1)
+    x -= means[group]
+    eig, axes = np.linalg.eigh((x.T @ x) / len(x))
+    keep = eig > max(eig[-1] * 1e-9, 1e-14)
+    rank = int(keep.sum())
+    # Start at the separate micrograph maxima, then move all parameters together.
+    start, strength = _isotropic_peaks(grid, pooled[groups])
+    if not rank:
+        offsets[groups], stiffness[groups] = start, strength
+        return offsets, stiffness, coeff, supported, 0, 0, True
+    # Scale the intercepts and whiten the detector basis to give similar
+    # curvature per optimizer coordinate, even for very unequal particle counts.
+    transform = axes[:, keep] / np.sqrt(eig[keep] * len(size))
+    x = x @ transform
+    scaling = np.sqrt(size.mean() / size)
+    bound = grid[-1]
+    limits = np.r_[bound / scaling, np.full(rank, bound * np.sqrt(len(size)))]
+    initial = np.r_[start / scaling, np.zeros(rank)]
+    penalty = max(float(np.median(strength / size)), 1e-10)
+    factor = -1. / (penalty * size.mean())
+
+    def objective(params, *, curvature=False):
+        intercept = params[:-rank] * scaling
+        total, derivative = 0., np.zeros_like(params)
+        for first in range(0, len(x), 65536):
+            block = slice(first, first + 65536)
+            g, z = group[block], x[block]
+            at = intercept[g] + np.einsum("ij,j->i", z, params[-rank:])
+            gain, slope, local = _scale_curve_at(grid, profiles[block], at)
+            if curvature:
+                derivative[:-rank] += np.bincount(g, weights=local, minlength=len(size))
+                continue
+            # Do not extrapolate correlation beyond the search. A quadratic
+            # cost outside the sampled interval pulls saturated trials back.
+            excess = at - np.clip(at, -bound, bound)
+            total += (gain - .5 * penalty * excess**2).sum()
+            slope -= penalty * excess
+            derivative[:-rank] += np.bincount(g, weights=slope, minlength=len(size))
+            derivative[-rank:] += np.einsum("ij,i->j", z, slope)
+        if curvature:
+            return np.maximum(derivative[:-rank], 0.)
+        derivative[:-rank] *= scaling
+        return total * factor, derivative * factor
+
+    fit = minimize(objective, initial, jac=True, method="L-BFGS-B",
+                   bounds=np.column_stack((-limits, limits)), options={"maxiter": 45, "ftol": 1e-11, "gtol": 1e-7})
+    params = initial
+    if np.isfinite(fit.fun) and np.isfinite(fit.x).all() and fit.fun <= objective(initial)[0]:
+        params = fit.x
+    coeff = transform @ params[-rank:]
+    offsets[groups] = scaling * params[:-rank] - means @ coeff
+    stiffness[groups] = objective(params, curvature=True)
+    return offsets, stiffness, coeff, supported, rank, int(fit.nit), bool(fit.success)
+
+
+def _combined_isotropic(grid, scores, ids, xy, prior, minimum, folds, info):
+    """Fit one scale per micrograph and a shared detector field in log percent."""
+    import numpy as np
+
+    xy = np.asarray(xy, dtype=float)
+    if xy.shape != (len(ids), 2):
+        raise ValueError("Combined scale fitting requires fractional particle X and Y coordinates")
+    valid = np.isfinite(xy).all(axis=1) & ((xy >= 0) & (xy <= 1)).all(axis=1)
+    _, inverse = np.unique(ids, return_inverse=True)
+    inverse = inverse.ravel()
+    size = np.bincount(inverse, weights=valid.astype(float))
+    good = valid & _isotropic_support(scores)
+    info.update(coefficient_names=["x", "y", "xx", "xy", "yy"], coefficients=[0.] * 5, design_rank=0,
+                supported_particles=0, invalid_xy=int((~valid).sum()),
+                applied_particles=0, detector_split_correlation=None,
+                detector_rms_percent=0., micrograph_rms_percent=0.)
+    u, v = np.where(valid[:, None], xy, .5).T - .5
+    design = np.column_stack((u, v, u*u, u*v, v*v))
+    # A micrograph intercept represents the mean across its actual pick
+    # positions. No detector constant can trade against those offsets.
+    for column in design.T:
+        mean = np.bincount(inverse, weights=column) / size.clip(min=1)
+        column -= mean[inverse]
+    raw, stiffness, coeff, supported, rank, nit, success = _combined_scale_solution(
+        grid, scores, inverse, design, good, minimum)
+    if not supported.any():
+        info["reason"] = "No micrograph has enough valid positions and an informative pooled scale profile."
+        return np.zeros(len(ids)), info
+    live = valid & supported[inverse]
+    good &= live
+    weights = size * supported
+    info.update(supported_units=int(supported.sum()), design_rank=rank, coefficients=coeff.tolist(),
+                supported_particles=int(good.sum()), applied_particles=int(live.sum()),
+                iterations=nit, converged=success, map_offset_percent=float(np.average(raw, weights=weights)))
+    field = design @ coeff
+    paired = supported.copy()
+    offsets, fields = [], []
+    if folds is not None:
+        for fold in folds:
+            fold = np.asarray(fold)
+            est, _, slopes, ok, _, _, _ = _combined_scale_solution(
+                grid, fold, inverse, design, good & _isotropic_support(fold), minimum)
+            paired &= ok
+            offsets.append(est)
+            fields.append(design @ slopes)
+        rows = live & paired[inverse]
+        if rows.any():
+            a, b = (z[rows] for z in fields)
+            info["detector_split_rms_difference_percent"] = float(np.sqrt(np.mean((a-b)**2)))
+            if min(a.std(), b.std()) > 1e-10:
+                info["detector_split_correlation"] = float(np.corrcoef(a, b)[0, 1])
+    restrained = _isotropic_shrink(grid, raw, stiffness, weights,
+                                  (*offsets, paired) if folds is not None else None, prior, info)
+    if "reason" in info:
+        info["micrograph_restraint_note"] = info.pop("reason")
+    fitted = _center_isotropic(restrained[inverse] + field, live.astype(float), grid[-1])
+    applied = fitted[live]
+    # Recompute the actual components after clipping and centering.
+    avg = np.bincount(inverse, weights=fitted) / size.clip(min=1)
+    shared = avg[inverse[live]]
+    info.update(raw_at_bound_fraction=float(np.mean(np.abs(raw[inverse[live]] + field[live]) >= grid[-1] - 1e-8)),
+                at_bound_fraction=float(np.mean(np.abs(applied) >= grid[-1] - 1e-8)),
+                rms_percent=float(np.sqrt(np.mean(fitted**2))),
+                micrograph_rms_percent=float(np.sqrt(np.sum(shared**2) / len(ids))),
+                detector_rms_percent=float(np.sqrt(np.sum((applied - shared)**2) / len(ids))))
+    return fitted, info
+
+
+def fit_isotropic_profiles(grid, training, micrograph_ids, defocus_A, xy, mode, prior_percent,
+                           *, min_particles=2, training_folds=None):
+    """Return relative 100*log(m) by input row plus compact JSON-safe diagnostics.
+
+    The grid is symmetric and uniformly spaced, with zero at its middle. The
+    two optional fold profiles use disjoint subsets of the training frequencies.
+    The outer assessment profiles are never passed into this function.
+    """
+    import numpy as np
+
+    grid = np.asarray(grid, dtype=float)
+    scores = np.asarray(training)
+    ids = np.asarray(micrograph_ids)
+    if (grid.ndim != 1 or len(grid) < 3 or len(grid) % 2 != 1 or not np.isfinite(grid).all()
+            or grid[-1] <= 0 or np.any(np.diff(grid) <= 0)
+            or not np.allclose(grid, np.linspace(-grid[-1], grid[-1], len(grid)),
+                                               atol=1e-9, rtol=1e-6)):
+        raise ValueError("Isotropic scale needs a symmetric uniform grid with a central zero")
+    if (ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu" or np.any(ids < 0)
+            or scores.shape != (len(ids), len(grid)) or scores.dtype.kind not in "fiu"):
+        raise ValueError("Isotropic profiles require one curve and an integer micrograph UID per particle")
+    if mode not in ("defocus", "position", "micrograph", "particle", "combined"):
+        raise ValueError("Unknown isotropic magnification mode")
+    if not isinstance(min_particles, (int, np.integer)) or min_particles < 1:
+        raise ValueError("Isotropic magnification requires a positive minimum particle count")
+    if prior_percent != "auto":
+        prior_percent = float(prior_percent)
+        if not np.isfinite(prior_percent) or prior_percent < 0:
+            raise ValueError("Isotropic scale prior width must be nonnegative or auto")
+    if training_folds is not None:
+        if len(training_folds) != 2 or any(np.shape(f) != scores.shape for f in training_folds):
+            raise ValueError("Isotropic training folds must have shape (2, particles, trials)")
+    good = _isotropic_support(scores)
+    diagnostics = dict(mode=mode, supported_particles=int(good.sum()), supported_units=0,
+                       prior_percent=prior_percent, effective_prior_percent=None, split_peak_correlation=None,
+                       split_noise_percent=None, raw_at_bound_fraction=0., at_bound_fraction=0.,
+                       rms_percent=0., coefficients=[], coefficient_names=[])
+    if mode == "combined":
+        return _combined_isotropic(grid, scores, ids, xy, prior_percent, min_particles, training_folds, diagnostics)
+    result = np.zeros(len(ids))
+    if not good.any():
+        diagnostics["reason"] = "No informative isotropic scale profiles."
+        return result, diagnostics
+
+    inverse = None
+    if mode == "particle":
+        unit_scores = scores
+        weights = good.astype(float)
+    else:
+        _, inverse, sizes = np.unique(ids, return_inverse=True, return_counts=True)
+        inverse = inverse.ravel()
+        if mode == "position":
+            xy = np.asarray(xy, dtype=float)
+            if xy.shape != (len(ids), 2):
+                raise ValueError("Detector scale fitting requires fractional particle X and Y coordinates")
+            valid_xy = np.isfinite(xy).all(axis=1) & ((xy >= 0) & (xy <= 1)).all(axis=1)
+            good &= valid_xy
+            enough = np.bincount(inverse[good], minlength=len(sizes)) >= min_particles
+            live = valid_xy & enough[inverse]
+            weights = live.astype(float)
+            unit_scores = scores
+        else:
+            unit_scores, count = _isotropic_pool(scores, inverse, len(sizes))
+            weights = np.where((count >= min_particles) & _isotropic_support(unit_scores), sizes, 0.)
+    live = weights > 0
+    diagnostics["supported_units"] = int(live.sum())
+    if live.sum() < 2:
+        diagnostics["reason"] = "Relative scale requires at least two supported units."
+        return result, diagnostics
+
+    if mode in ("particle", "micrograph"):
+        raw, stiffness = _isotropic_peaks(grid, unit_scores)
+        paired = live.copy()
+        peaks = []
+        if training_folds is not None:
+            for fold in training_folds:
+                sub = np.asarray(fold)
+                if mode == "micrograph":
+                    sub, count = _isotropic_pool(sub, inverse, len(weights))
+                    paired &= count >= min_particles
+                paired &= _isotropic_support(sub)
+                peaks.append(_isotropic_peaks(grid, sub)[0])
+        diagnostics["raw_at_bound_fraction"] = float(np.mean(np.abs(raw[live]) >= grid[-1] - 1e-8))
+        shifts = _isotropic_shrink(grid, raw, stiffness, weights, (*peaks, paired) if peaks else None,
+                                   prior_percent, diagnostics)
+    else:
+        if mode == "defocus":
+            df = np.asarray(defocus_A, dtype=float)
+            if df.shape != ids.shape or not np.isfinite(df).all():
+                raise ValueError("The defocus model needs one finite mean defocus per particle")
+            focus = np.bincount(inverse, weights=df) / sizes / 1e4
+            design = (focus - np.average(focus, weights=weights))[:, None]
+            diagnostics["coefficient_names"] = ["percent_per_um"]
+            profiles = unit_scores[live]
+            rows = live
+        else:
+            u, v = np.where(valid_xy[:, None], xy, .5).T - .5
+            design = np.column_stack((u, v, u*u, u*v, v*v))
+            population = np.bincount(inverse[live], minlength=len(sizes)).clip(min=1)
+            for column in design.T:
+                means = np.bincount(inverse[live], weights=column[live], minlength=len(sizes)) / population
+                column -= means[inverse]
+            diagnostics["coefficient_names"] = ["x", "y", "xx", "xy", "yy"]
+            rows = live & good
+            profiles = unit_scores[rows]
+        # Apply the fitted field to supported groups, even to individual
+        # blank images whose positions did not contribute to the fit.
+        coeff = _isotropic_field(grid, profiles, design[rows], weights[rows], diagnostics)
+        shifts = design @ coeff
+        diagnostics["raw_at_bound_fraction"] = float(np.mean(np.abs(shifts[live]) >= grid[-1] - 1e-8))
+    fitted = _center_isotropic(shifts, weights, grid[-1])
+    result = fitted[inverse] if mode in ("micrograph", "defocus") else fitted
+    diagnostics["rms_percent"] = float(np.sqrt(np.mean(result**2)))
+    diagnostics["at_bound_fraction"] = float(np.mean(np.abs(fitted[live]) >= grid[-1] - 1e-8))
+    return result, diagnostics
+
+
+def _edge_noise_stats(image):
+    """Estimate background location, scale and two lag-one correlations from the rim."""
+    import numpy as np
+
+    n = image.shape[0]
+    width = max(1, min(16, n // 16))
+    # Sample complete scan lines so neighboring pairs stay adjacent. Limit
+    # median work for large stacks. The center never contributes to the fit.
+    stride = max(1, (n * width + 4095) // 4096)
+    rim = np.stack((image[:width:stride], image[::-1][:width:stride],
+                    image.T[:width:stride], image.T[::-1][:width:stride])).astype(np.float64)
+    median = np.median(rim)
+    scale = 1.4826 * np.median(np.abs(rim - median))
+    if scale == 0:
+        return float(median), 0., 0., 0.
+    # Reject isolated large contaminants, including their incident pairs.
+    good = np.abs(rim - median) <= 4. * scale
+    clean = rim[good]
+    mean = clean.mean()
+    sigma = clean.std()
+    if sigma == 0:
+        return float(mean), 0., 0., 0.
+    z = np.where(good, (rim - mean) / sigma, 0.)
+    counts = (good[..., 1:] & good[..., :-1]).reshape(2, -1).sum(axis=1)
+    cross = (z[..., 1:] * z[..., :-1]).reshape(2, -1).sum(axis=1)
+    # Avoid fitting random fluctuations on white backgrounds or tiny boxes.
+    rho = np.where((counts >= 32) & (np.abs(cross) > 2 * np.sqrt(counts)),
+                   cross / np.maximum(1, counts), 0.).clip(-.8, .8)
+    return float(mean), float(sigma), float(rho[0]), float(rho[1])
+
+
+def _extend_isotropic_box(image, target, pad, uid, seed):
+    """Continue a separable Gaussian background into the missing sinc samples."""
+    import numpy as np
+    from scipy.signal import lfilter
+
+    mean, sigma, rho_x, rho_y = _edge_noise_stats(image)
+    if sigma == 0.:
+        target.fill(mean)
+        target[pad:-pad, pad:-pad] = image
+        return
+    target[pad:-pad, pad:-pad] = image
+    # Use both words of a CryoSPARC UID. Stack order and batch size must
+    # never determine the random sequence assigned to a particle.
+    rng = np.random.default_rng([uid & 0xffffffff, uid >> 32, seed])
+
+    def sides(view, along, across):
+        # Draw pairs of strips in order from the original boundary outward.
+        # Each line starts with stationary variance along its long axis.
+        z = rng.standard_normal((2, pad, view.shape[1]), dtype=np.float32)
+        if along:
+            gain = np.float32(math.sqrt(1 - along**2))
+            z[..., 0] /= gain
+            z = lfilter(np.array([gain], np.float32), np.array([1., -along], np.float32), z)
+        z *= np.float32(sigma * math.sqrt(1 - across**2))
+        if across:
+            # Condition only on the adjacent edge, limiting bright outliers.
+            # Independent innovations preserve variance as the edge influence decays.
+            edge = np.stack((view[pad], view[-pad-1])) - np.float32(mean)
+            z[:, 0] += np.float32(across) * np.clip(edge, -4*sigma, 4*sigma)
+            for k in range(1, pad):
+                z[:, k] += np.float32(across) * z[:, k-1]
+        z += np.float32(mean)
+        view[:pad] = z[0, ::-1]
+        view[-pad:] = z[1]
+
+    sides(target[:, pad:-pad], rho_x, rho_y)
+    sides(target.T, rho_y, rho_x)  # includes the corners
+
+
+def _isotropic_padding_inputs(x, m, padding, uids, seed):
+    import numpy as np
+
+    if padding not in ("matched", "zero"):
+        raise ValueError("Isotropic padding must be matched or zero")
+    if not isinstance(seed, (int, np.integer)) or seed < 0:
+        raise ValueError("Use a nonnegative integer padding seed")
+    ids = np.arange(len(x), dtype=np.uint64) if uids is None else np.asarray(uids)
+    if ids.shape != (len(x),) or ids.dtype.kind not in "iu" or (ids < 0).any():
+        raise ValueError("Expected one unsigned particle UID per image for noise padding")
+    widths = np.zeros(len(x), dtype=np.intp)
+    if padding == "matched":
+        # The most distant tap lies up to 20 pixels beyond the outer
+        # sample center. A separate width per UID keeps draws batch invariant.
+        if (m > 2.).any():
+            raise ValueError("Matched padding requires magnifications at most 2")
+        widths[m != 1] = 20 + np.ceil(np.maximum(0., m[m != 1] - 1.) * (x.shape[-1] // 2)).astype(np.intp)
+    return ids, widths
+
+
+def _isotropic_torch(images, magnifications, device, *, padding=DEFAULT_ISOTROPIC_PADDING, uids=None, seed=0):
+    """Apply the same centered Kaiser-sinc operator as the CPU path on both axes."""
+    import numpy as np
+    import torch
+
+    n = images.shape[-1]
+    magnifications = np.asarray(magnifications, dtype=np.float64)
+    ids, widths = _isotropic_padding_inputs(images, magnifications, padding, uids, seed)
+    pad = int(widths.max(initial=0))
+    if pad:
+        source = np.zeros((len(images), n + 2*pad, n + 2*pad), np.float32)
+        for i, width in enumerate(widths):
+            if width:
+                box = slice(pad-width, pad+n+width)
+                _extend_isotropic_box(images[i], source[i, box, box], width, int(ids[i]), int(seed))
+            else:
+                source[i, pad:pad+n, pad:pad+n] = images[i]
+    else:
+        source = images
+    with torch.no_grad():
+        x = torch.as_tensor(source, dtype=torch.float32, device=device)
+        row = torch.arange(n, device=device)
+        taps = torch.arange(-19, 21, device=device)
+        # Form the small displacement before rounding to float32. Adding a
+        # fractional displacement to a large pixel coordinate loses precision.
+        dm = torch.as_tensor(magnifications - 1., dtype=x.dtype, device=device)[:, None]
+        delta = dm * (row - n // 2)
+        base = delta.floor()
+        col = (row + base.long())[:, :, None] + taps + pad
+        d = (delta - base)[:, :, None] - taps
+        w = torch.special.i0(9 * (1 - (d / 20).square()).clamp_min_(0).sqrt_())
+        w *= torch.sinc(d / (1 + dm.clamp_min(0))[:, :, None])
+        w /= w.sum(dim=2, keepdim=True)
+        w.masked_fill_((col < 0) | (col >= x.shape[-1]), 0)
+        kernel = x.new_zeros((len(images), n, x.shape[-1])).scatter_add_(2, col.clamp_(0, x.shape[-1]-1), w)
+        y = torch.bmm(kernel, torch.bmm(x, kernel.transpose(1, 2)))
+        return y.cpu().numpy()
+
+
+def resample_isotropic(images, magnifications, device="cpu", *, padding=DEFAULT_ISOTROPIC_PADDING, uids=None, seed=0):
+    """Undo image enlargement m by sampling x[N//2 + m * (u - N//2)].
+
+    A 40-tap Kaiser-windowed sinc (beta 9) narrows the passband on reduction.
+    The default fills off-box taps with background noise before filtering.
+    Supply particle UIDs for reproducible draws across batches. Without UIDs
+    this low-level helper uses row indices. Zero extension is also available.
+    The input and output have the same nominal pixel size and box dimensions.
+    """
+    import numpy as np
+
+    x = np.asarray(images, dtype=np.float32)
+    m = np.asarray(magnifications, dtype=np.float64)
+    if x.ndim != 3 or x.shape[1] != x.shape[2] or x.shape[1] < 4:
+        raise ValueError("Expected a batch of square particle images")
+    if m.shape != (len(x),) or not np.isfinite(m).all() or (m <= 0).any():
+        raise ValueError("Expected one finite positive magnification per particle")
+    if not np.isfinite(x).all():
+        raise ValueError("Input particle pixels must be finite")
+    ids, widths = _isotropic_padding_inputs(x, m, padding, uids, seed)
+    changed = m != 1
+    if not changed.any():
+        return x.copy()
+    if str(device).split(":")[0] == "cuda":
+        out = _isotropic_torch(x, m, device, padding=padding, uids=ids, seed=seed)
+        out[~changed] = x[~changed]
+        return out
+
+    from scipy.sparse import csr_matrix
+
+    out = x.copy()
+    n = x.shape[-1]
+    row = np.arange(n)
+    last = None
+    for i in np.flatnonzero(changed):
+        pad = int(widths[i])
+        extended = n + 2*pad
+        if m[i] != last:
+            position = n // 2 + m[i] * (row - n // 2)
+            col = np.floor(position).astype(np.int64)[:, None] + np.arange(-19, 21)
+            d = position[:, None] - col
+            w = np.i0(9 * np.sqrt(np.maximum(0, 1 - (d / 20) ** 2)))
+            w *= np.sinc(d / max(1., m[i]))
+            w /= w.sum(axis=1, keepdims=True)
+            col += pad
+            valid = (col >= 0) & (col < extended)
+            rows = np.broadcast_to(row[:, None], col.shape)
+            kernel = csr_matrix((w[valid].astype(np.float32), (rows[valid], col[valid])), shape=(n, extended))
+            last = m[i]
+        if pad:
+            source = np.empty((extended, extended), np.float32)
+            _extend_isotropic_box(x[i], source, pad, int(ids[i]), int(seed))
+        else:
+            source = x[i]
+        out[i] = (kernel @ (kernel @ source).T).T
+    return out
+
+
+def _isotropic_output_dir(directory, uid):
+    if not isinstance(uid, str) or not uid.startswith("J") or not uid[1:].isdigit():
+        raise ValueError("Invalid External job UID for stack output")
+    job_dir = Path(directory).resolve() / uid
+    if not job_dir.is_dir():
+        raise ValueError(f"Expected an accessible External job directory at {job_dir}")
+    return job_dir
+
+
+def check_isotropic_storage(particles, directory, job, precision):
+    """Check the minimum space and staging permissions before loading any reference."""
+    import shutil
+    import mrcfile
+    import numpy as np
+
+    job_dir = _isotropic_output_dir(directory, job.uid)
+    if (job_dir / "isotropic_particles").exists():
+        raise FileExistsError(f"Corrected stacks already exist in {job_dir}")
+    shapes = np.asarray(particles["blob/shape"])
+    if (shapes.shape != (len(particles), 2) or shapes.dtype.kind not in "iu" or (shapes < 4).any()
+            or (shapes[:, 0] != shapes[:, 1]).any()):
+        raise ValueError("Isotropic magnification requires square particle boxes")
+    dtype = np.dtype(precision)
+    if precision == "float16":
+        try:
+            if mrcfile.utils.mode_from_dtype(dtype) != 12:
+                raise ValueError("Unexpected floating point mode")
+        except (AttributeError, ValueError, TypeError) as exc:
+            raise ValueError("Writing float16 requires an mrcfile version supporting MRC mode 12") from exc
+    payload = int(np.sum(shapes[:, 0].astype(np.uint64)**2)) * dtype.itemsize
+    free = shutil.disk_usage(job_dir).free
+    job.log(f"New {precision} stacks require approximately {payload/1024**3:,.2f} GiB. "
+            f"{free/1024**3:,.2f} GiB available.")
+    if payload > free:
+        raise OSError(f"Insufficient space in {job_dir} for {len(particles):,} corrected particles")
+    with tempfile.TemporaryFile(dir=job_dir):
+        pass
+
+
+def write_isotropic_stacks(particles, derived, magnifications, directory, job, *, device="cpu",
+                           batch_size=24, precision=DEFAULT_ISOTROPIC_PRECISION, stack_reader=None,
+                           padding=DEFAULT_ISOTROPIC_PADDING, seed=0):
+    """Write project-local MRC stacks and update a private copy of the output slots.
+
+    The caller handles CTF frame conversion. Alignments keep their original
+    units, so their shifts, including any 2D shifts, shrink by the same factor
+    as the image. Source image paths, signs and pixel sizes remain untouched.
+    """
+    import shutil
+    import mrcfile
+    import numpy as np
+
+    m = np.asarray(magnifications, dtype=np.float64)
+    n = len(particles)
+    if not n or m.shape != (n,) or not np.isfinite(m).all() or (m <= 0).any():
+        raise ValueError("Expected one finite positive magnification per particle")
+    if precision not in ("float16", "float32") or batch_size < 1:
+        raise ValueError("Use float16 or float32 output and a positive batch size")
+    if padding not in ("matched", "zero"):
+        raise ValueError("Isotropic padding must be matched or zero")
+    uids = np.asarray(particles["uid"])
+    if not np.array_equal(derived["uid"], particles["uid"]):
+        raise ValueError("Isotropic output must preserve input particle UID order")
+    dtype = np.dtype(precision)
+    source = {key: np.asarray(particles[key]) for key in ("blob/path", "blob/idx", "blob/shape")}
+    shapes = source["blob/shape"]
+    idx = source["blob/idx"]
+    px = np.asarray(particles["blob/psize_A"])
+    if (shapes.shape != (n, 2) or shapes.dtype.kind not in "iu" or (shapes < 4).any()
+            or (shapes[:, 0] != shapes[:, 1]).any() or px.shape != (n,)
+            or not np.isfinite(px).all() or (px <= 0).any() or idx.dtype.kind not in "iu"):
+        raise ValueError("Isotropic resampling needs square particle boxes, positive pixel sizes and integer indices")
+    updates = {"blob/path": np.empty(n, object), "blob/idx": np.empty_like(idx)}
+    fields = set(particles.fields())
+    for key in ("alignments3D/shift", "alignments2D/shift"):
+        if key in fields:
+            shifts = np.asarray(particles[key])
+            if shifts.ndim != 2 or shifts.shape != (n, 2) or shifts.dtype.kind != "f":
+                raise ValueError(f"Expected one pair of coordinates per particle in {key}")
+            updates[key] = (shifts / m[:, None]).astype(shifts.dtype)
+    for key in ("blob/min", "blob/max"):
+        if key in fields:
+            updates[key] = np.empty_like(particles[key], subok=False)
+    if "blob/format" in fields:
+        updates["blob/format"] = "MRC"
+    for key in updates:
+        if key not in derived.fields() or np.shares_memory(particles[key], derived[key]):
+            raise ValueError(f"Isotropic output needs a separate writable copy of {key}")
+
+    root = Path(directory).resolve()
+    uid = job.uid
+    job_dir = _isotropic_output_dir(root, uid)
+    # Sequential reads even when the selected records were scrambled. Each
+    # output stack has a single sampling rate, matching its MRC voxel size.
+    path_ids = {}
+    path_order = np.fromiter((path_ids.setdefault(p, len(path_ids)) for p in source["blob/path"]),
+                             dtype=np.int64, count=n)
+    order = np.lexsort((idx, path_order, px, shapes[:, 0]))
+    side, step = shapes[order, 0], px[order]
+    breaks = np.flatnonzero((side[1:] != side[:-1]) | (step[1:] != step[:-1])) + 1
+    groups = []
+    required = 0
+    for rows in np.split(order, breaks):
+        box = int(shapes[rows[0], 0])
+        row_bytes = box * box * dtype.itemsize
+        limit = min(4096, int(np.iinfo(idx.dtype).max) + 1, max(1, (128 * 1024**2) // row_bytes))
+        required += len(rows) * row_bytes + 1024 * ((len(rows) + limit - 1) // limit)
+        groups.append((rows, box, limit))
+    free = shutil.disk_usage(job_dir).free
+    if required > free:
+        raise OSError(f"Insufficient space for {precision} stacks in {job_dir}: need {required:,} bytes, "
+                      f"only {free:,} free")
+    output_dir = job_dir / "isotropic_particles"
+    # For a scale m > 1 the input extends to (N//2)/m in output pixels.
+    # Report the geometric edge width separately from the sinc kernel radius.
+    border = (shapes[:, 0] // 2) * np.maximum(0., 1. - 1. / m)
+    fill = (f"Matched noise padding uses the particle rim, particle UID and seed {seed}."
+            if padding == "matched" else "Resampling uses zero outside the source box.")
+    job.log(f"{fill} {np.count_nonzero(border):,} particles shrink. "
+            f"Maximum exposed border per side {border.max():.2f} pixels.")
+    job.log(f"Writing {n:,} corrected particles as {precision} MRC stacks "
+            f"({required / 1024**3:.2f} GiB) under {uid}/{output_dir.name}")
+    poll = _ctf_status_poll(job)
+    poll()
+    start = last_log = time.monotonic()
+    completed = stack_id = 0
+    event = None
+    output_dir.mkdir(exist_ok=False)
+    try:
+        with (nullcontext(stack_reader) if stack_reader is not None else ParticleStackReader(root)) as reader:
+            for rows, box, limit in groups:
+                batch = min(batch_size, max(1, (64 * 1024**2) // (4 * box * box)))
+                for offset in range(0, len(rows), limit):
+                    selection = rows[offset:offset + limit]
+                    stack_id += 1
+                    path = output_dir / f"particles_{stack_id:06d}.mrc"
+                    stack = np.empty((len(selection), box, box), dtype=dtype)
+                    for first in range(0, len(selection), batch):
+                        poll()
+                        part = selection[first:first + batch]
+                        images = reader.read({key: col[part] for key, col in source.items()})
+                        corrected = resample_isotropic(images, m[part], device, padding=padding,
+                                                       uids=uids[part], seed=seed)
+                        if not np.isfinite(corrected).all() or (dtype.itemsize == 2 and
+                                (corrected.max() > 65504. or corrected.min() < -65504.)):
+                            raise ValueError(f"Corrected particle pixels cannot be represented as {precision}")
+                        stack[first:first + len(part)] = corrected
+                    with mrcfile.new(path) as out:
+                        out.set_data(stack)
+                        out.set_image_stack()
+                        out.voxel_size = float(px[selection[0]])
+                    updates["blob/path"][selection] = path.relative_to(root).as_posix()
+                    updates["blob/idx"][selection] = np.arange(len(selection))
+                    if "blob/min" in updates:
+                        updates["blob/min"][selection] = stack.min(axis=(1, 2))
+                    if "blob/max" in updates:
+                        updates["blob/max"][selection] = stack.max(axis=(1, 2))
+                    del stack
+                    completed += len(selection)
+                    now = time.monotonic()
+                    if completed == n or now - last_log >= 15 or event is None:
+                        rate = completed / max(1e-6, now - start)
+                        line = (f"Resampled {completed:,}/{n:,} particles, {rate:,.0f} particles/s, "
+                                f"elapsed {now - start:.0f} s, ETA {(n - completed) / rate:.0f} s")
+                        if event is None:
+                            event = job.log(line, name="ctf_isotropic_progress")
+                        else:
+                            job.log(line, id=event)
+                        last_log = now
+        for key, values in updates.items():
+            derived[key][:] = values
+        if not np.array_equal(derived["blob/path"], updates["blob/path"]):
+            raise ValueError("The output dataset truncated a corrected stack path")
+    except BaseException:
+        # This directory was created exclusively above. Never touch the input
+        # images or any output from an earlier run.
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+
+
+def isotropic_trial(columns, m):
+    """View original detector images at scale m without changing shifts or the saved matrix.
+
+    q_ref = m M q_detector, so both principal defoci divide by m². This keeps
+    the incoming quadratic phase while evaluating the reference, Cs, aberrations
+    and optional Ewald curvature at the corrected spatial frequencies.
+    """
+    import numpy as np
+
+    n = len(columns[CTF_FIELDS[0]])
+    m = np.broadcast_to(np.asarray(m, dtype=float), (n,))
+    if not np.isfinite(m).all() or np.any(m <= 0):
+        raise ValueError("Isotropic magnification must be finite and positive")
+    old = _deviations(columns.get("ctf/anisomag"), n)
+    matrix = old * m[:, None]
+    matrix[:, ::3] += (m - 1.)[:, None]
+    trial = {**columns, "ctf/anisomag": matrix}
+    for key in CTF_FIELDS[:2]:
+        value = np.asarray(columns[key]) / m**2
+        trial[key] = value.astype(columns[key].dtype, copy=False)
+        if not np.isfinite(trial[key]).all():
+            raise ValueError(f"Nonfinite defocus after isotropic conversion of {key}")
+    return trial
+
+
+@_no_grad
+def isotropic_profiles(model, images, columns, grid, masks=None):
+    """Score matching half-map predictions. Keep shell folds and the holdout disjoint."""
+    import torch
+
+    key = (tuple(images.shape[1:]), float(columns["blob/psize_A"][0]))
+    if masks is None:
+        masks = {}
+    if key not in masks:
+        _, _, shell, _, _, validation, training, _ = model._grid(*key)
+        # Alternation follows retained training shells, skipping every held-out shell.
+        first = training & (training.long().cumsum(0) % 2 == 1)
+        second = training & ~first
+        if not second.any().item():
+            raise ValueError("Isotropic magnification requires at least two training shells. Widen the fit band.")
+        masks[key] = torch.stack((first[shell], second[shell], validation)).float().T.contiguous()
+    masks3 = masks[key]
+    observation = None
+    curves = []
+    for percent in grid:
+        trial = isotropic_trial(columns, math.exp(.01 * percent))
+        p = model.prepare(images, trial, optical_prediction=True, reuse_observation=observation)
+        x, y = p.prediction, p.observed
+        if observation is None:
+            observation = p
+            yy = ((y.real.square() + y.imag.square()) * p.weights) @ masks3
+            yy = torch.cat([yy[:, :2].sum(1, keepdim=True), yy], dim=1)
+        xy = ((x.real * y.real + x.imag * y.imag) * p.weights) @ masks3
+        xx = ((x.real.square() + x.imag.square()) * p.weights) @ masks3
+        xy = torch.cat([xy[:, :2].sum(1, keepdim=True), xy], dim=1)
+        xx = torch.cat([xx[:, :2].sum(1, keepdim=True), xx], dim=1)
+        curves.append(xy / (xx.sqrt() * yy.sqrt()).clamp_min(1e-30))
+    return torch.stack(curves, dim=-1).cpu().numpy()
+
+
+def _scale_holdout_change(grid, scores, pct):
+    """Local quadratic interpolation of the withheld curve, used for reporting only."""
+    import numpy as np
+
+    step = grid[1] - grid[0]
+    center = len(grid) // 2
+    j = np.clip(np.rint(pct / step).astype(int) + center, 1, len(grid) - 2)
+    x = (pct - grid[j]) / step
+    i = np.arange(len(pct))
+    a, b, c = (scores[i, j + shift].astype(float) for shift in (-1, 0, 1))
+    return b - scores[:, center] + .5 * x * ((c - a) + x * (a - 2*b + c))
+
+
+def plot_isotropic_mag(grid, scores, pct, gains, defocus, xy, diagnostics, seed, micrograph_ids, minimum):
+    import numpy as np
+
+    figure = _figure((11.2, 7.4))
+    figure.suptitle(f"Relative isotropic magnification · {diagnostics['mode']}", color=INK, weight="bold")
+    (a, b), (c, d) = figure.subplots(2, 2)
+    unit = "Particles"
+    applied = pct
+    curves = scores
+    if diagnostics["mode"] in ("micrograph", "defocus"):
+        unit = "Micrographs"
+        _, index, inverse = np.unique(micrograph_ids, return_index=True, return_inverse=True)
+        inverse = inverse.ravel()
+        applied = pct[index]
+        defocus = np.bincount(inverse, weights=defocus) / np.bincount(inverse)
+        curves = np.empty((len(index), 3, len(grid)))
+        for k in range(3):
+            pooled, count = _isotropic_pool(scores[:, k], inverse, len(index))
+            pooled[count < minimum] = 0
+            curves[:, k] = pooled
+    valid = _isotropic_support(curves[:, 0])
+    raw = _isotropic_peaks(grid, curves[:, 0])[0]
+    bins = np.linspace(grid[0], grid[-1], 44)
+    a.hist(raw[valid], bins=bins, color="#b7c6d3", label="Raw peak")
+    a.hist(applied, bins=bins, histtype="step", color="#087e93", linewidth=2., label="Applied")
+    a.legend(frameon=False, fontsize=9)
+    _format_axis(a, f"Particle RMS {diagnostics['rms_percent']:.3f}%", "Log magnification (%)", unit)
+    if diagnostics["mode"] == "combined":
+        xy = np.asarray(xy)
+        inverse = np.unique(micrograph_ids, return_inverse=True)[1].ravel()
+        ok = np.isfinite(xy).all(axis=1) & ((xy >= 0) & (xy <= 1)).all(axis=1)
+        _, _, supported = _combined_pool(scores[:, 0], inverse, valid & ok, minimum)
+        live = ok & supported[inverse]
+        size = np.bincount(inverse[live], minlength=len(supported))
+        means = np.bincount(inverse, weights=pct) / size.clip(min=1)
+        b.hist(means[supported], bins=bins, color="#087e93")
+        b.axvline(0, color=INK, lw=1)
+        title = f"Micrograph RMS {diagnostics['micrograph_rms_percent']:.3f}%"
+        if diagnostics["split_peak_correlation"] is not None:
+            title += f" · split r = {diagnostics['split_peak_correlation']:.3f}"
+        _format_axis(b, title, "Mean applied log magnification (%)", "Micrographs")
+        title = f"Detector RMS {diagnostics['detector_rms_percent']:.3f}%"
+        if diagnostics["detector_split_correlation"] is not None:
+            title += f" · split r = {diagnostics['detector_split_correlation']:.3f}"
+        if live.any():
+            residual = pct[live] - means[inverse[live]]
+            lim = max(1e-6, float(np.max(np.abs(residual))))
+            points = c.hexbin(*xy[live].T, C=residual, gridsize=30, extent=(0, 1, 0, 1),
+                              cmap="RdBu_r", vmin=-lim, vmax=lim)
+            figure.colorbar(points, ax=c, label="Within-micrograph shift (%)")
+        else:
+            c.text(.5, .5, "No supported micrographs", ha="center", va="center")
+        c.set(xlim=(0, 1), ylim=(1, 0))
+        _format_axis(c, title, "X fraction", "Y fraction")
+    else:
+        sample = np.flatnonzero(valid & _isotropic_support(curves[:, 1]) & _isotropic_support(curves[:, 2]))
+        if len(sample):
+            if len(sample) > 50000:
+                sample = np.random.default_rng(seed).choice(sample, 50000, replace=False)
+            one, two = (_isotropic_peaks(grid, curves[sample, k])[0] for k in (1, 2))
+            if len(sample) < 1000:
+                b.scatter(one, two, s=12, color="#087e93", alpha=.65)
+            else:
+                b.hexbin(one, two, gridsize=42, mincnt=1, bins="log", cmap="viridis")
+            b.plot(grid, grid, color="#ee9339", lw=1)
+        title = f"{unit} · training peaks"
+        if diagnostics["split_peak_correlation"] is not None:
+            title += f" · r = {diagnostics['split_peak_correlation']:.2f}"
+        _format_axis(b, title, "Shell split A (%)", "Shell split B (%)")
+    if diagnostics["mode"] == "position" and xy is not None:
+        lim = max(1e-6, float(np.max(np.abs(pct))))
+        points = c.hexbin(*xy.T, C=pct, gridsize=30, extent=(0, 1, 0, 1), cmap="RdBu_r", vmin=-lim, vmax=lim)
+        c.invert_yaxis()
+        figure.colorbar(points, ax=c, label="Mean log magnification (%)")
+        _format_axis(c, "Detector field", "X fraction", "Y fraction")
+    elif diagnostics["mode"] != "combined":
+        if len(applied) < 1000:
+            c.scatter(defocus / 1e4, applied, s=12, color="#087e93", alpha=.65)
+        else:
+            c.hexbin(defocus / 1e4, applied, gridsize=50, mincnt=1, bins="log", cmap="viridis")
+        _format_axis(c, "Applied scale vs. incoming defocus", "Mean defocus (µm)", "Log magnification (%)")
+    d.hist(gains * 1e3, bins=55, color="#087e93")
+    d.axvline(0, color=INK, lw=1)
+    _format_axis(d, f"Withheld shells · mean per micrograph {np.mean(gains):+.5f}",
+                 "Estimated correlation change (×10⁻³)", "Micrographs")
+    return figure
+
+
+def apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader, job):
+    import numpy as np
+
+    count = len(derived)
+    bound = args.isotropic_max_percent
+    steps = max(1, math.ceil(bound / args.isotropic_step_percent))
+    grid = np.linspace(-bound, bound, 2 * steps + 1)
+    grid[steps] = 0.
+    print_progress(f"Experimental isotropic magnification ({args.isotropic_mag}) on matching half-maps. "
+                   f"{len(grid)} scales over ±{bound:g}%. Every fifth radial shell is withheld. "
+                   "Both principal defoci are converted to the corrected scale, including when fixed.", job)
+    if args.isotropic_mag == "particle":
+        print_progress("Particle scale measures apparent size. Conformational or compositional differences "
+                       "can improve the held-out score too. Check for scale differences between states.", job)
+    elif args.isotropic_mag == "combined":
+        print_progress("Fitting one offset per micrograph plus a common quadratic detector field. "
+                       "Each micrograph's field averages to zero over its picks. Biological differences "
+                       "that track exposure or position can also affect the estimates.", job)
+    start = last = time.monotonic()
+    poll = _ctf_status_poll(job)
+    masks = {}
+    done, event = 0, None
+    scores = np.empty((count, 4, len(grid)), dtype=np.float32)
+    for rows in micrographs.values():
+        for offset in range(0, len(rows), args.batch_size):
+            poll()
+            index = rows[offset:offset + args.batch_size]
+            part = micrograph_columns(arrays, index)
+            images = stack_reader.read(part, preserve_float16=half_image_transfer(model))
+            scores[index] = isotropic_profiles(model, images, part, grid, masks)
+            done += len(index)
+            now = time.monotonic()
+            if done == count or now - last >= 15.:
+                line = f"Scored {done:,}/{count:,} particles at {done / max(now - start, .001):,.1f} particles/s"
+                if job is None:
+                    print_progress(line)
+                elif event is None:
+                    event = job.log(line, name="isotropic_scale_fit")
+                else:
+                    job.log(line, id=event)
+                last = now
+    if not np.isfinite(scores).all():
+        raise ValueError("Nonfinite scale correlations. Check image and reference values.")
+    xy = np.column_stack([arrays[k] for k in XY_FIELDS[:2]]) if set(XY_FIELDS[:2]) <= arrays.keys() else None
+    df = .5 * (arrays[CTF_FIELDS[0]].astype(float) + arrays[CTF_FIELDS[1]])
+    pct, info = fit_isotropic_profiles(grid, scores[:, 0], arrays["location/micrograph_uid"], df, xy,
+                                        args.isotropic_mag, args.isotropic_prior_percent,
+                                        min_particles=args.min_micrograph_particles,
+                                        training_folds=(scores[:, 1], scores[:, 2]))
+    m = np.exp(.01 * pct)
+    delta = _scale_holdout_change(grid, scores[:, 3], pct)
+    if not np.isfinite(m).all() or abs(pct.mean()) > 1e-7 or np.max(np.abs(pct)) > bound + 1e-7:
+        raise ValueError("Invalid relative isotropic magnification result")
+    rebased = isotropic_trial(arrays, m)
+    # The per-row scalar in this temporary matrix is for fitting untouched input
+    # images only. The output already contains resampled pixels, so it retains M.
+    for key in CTF_FIELDS[:2]:
+        arrays[key] = rebased[key]
+        derived[key][:] = arrays[key]
+    arrays["ctf/anisomag"] = rebased["ctf/anisomag"]
+    report = {}
+    for key, rows in micrographs.items():
+        report[key] = dict(micrograph_uid=int(key), particles=len(rows), isotropic_model=args.isotropic_mag,
+                           isotropic_mean_log_percent=float(pct[rows].mean()),
+                           isotropic_sd_log_percent=float(pct[rows].std()),
+                           isotropic_rebase_mean_A=float(np.mean(df[rows] * (1 / m[rows]**2 - 1))),
+                           isotropic_held_out_corr_change=float(delta[rows].mean()))
+    gains = np.array([row["isotropic_held_out_corr_change"] for row in report.values()])
+    info.update(particles=count, micrographs=len(micrographs), grid_log_percent=grid.tolist(),
+                geometric_mean=float(np.exp(np.log(m).mean())), held_out_corr_change=float(delta.mean()),
+                micrograph_mean_change=float(gains.mean()), positive_micrograph_fraction=float(np.mean(gains > 0)),
+                stack_precision=args.isotropic_stack_precision, padding=args.isotropic_padding,
+                padding_seed=args.seed if args.isotropic_padding == "matched" else None,
+                fit_seconds=time.monotonic() - start,
+                validation="Interpolated correlation change on withheld shells before residual CTF fitting",
+                convention="m > 1 means enlarged input. Sample I_in(m*x), divide shifts by m and defoci by m^2.")
+    print_progress(f"Applied log-scale RMS {info['rms_percent']:.4f}%. At search limit before and after centering and restraint "
+                   f"{info['raw_at_bound_fraction']:.1%} and {info['at_bound_fraction']:.1%}. "
+                   f"Mean estimated change on withheld shells {delta.mean():+.6f} before residual CTF fitting.", job)
+    combined = args.isotropic_mag == "combined"
+    if combined:
+        print_progress(f"Used {info['supported_units']:,}/{len(micrographs):,} micrographs. "
+                       f"Applied RMS from micrographs {info['micrograph_rms_percent']:.4f}% and "
+                       f"detector position {info['detector_rms_percent']:.4f}%. "
+                       f"Unusable positions {info['invalid_xy']:,}.", job)
+        if info["design_rank"] < 5:
+            print_progress(f"Only {info['design_rank']} of 5 detector terms were identifiable.", job)
+        if not info.get("converged", True):
+            print_progress("Joint fit stopped before convergence. Check the field and split agreement.", job)
+        if info["detector_split_correlation"] is not None:
+            print_progress(f"Detector field split correlation {info['detector_split_correlation']:.5f}. "
+                           f"RMS difference {info['detector_split_rms_difference_percent']:.4f}%.", job)
+        if "micrograph_restraint_note" in info:
+            print_progress("Micrograph offsets held at zero. " + info["micrograph_restraint_note"], job)
+    if info["split_peak_correlation"] is not None:
+        label = "Micrograph offset" if combined else "Training"
+        print_progress(f"{label} split correlation {info['split_peak_correlation']:.3f}. Estimated scale noise "
+                       f"{info['split_noise_percent']:.3f}%. Shared systematic errors can affect both splits.", job)
+    if info["effective_prior_percent"] is not None:
+        label = "Micrograph offset" if combined else "Scale"
+        print_progress(f"{label} restraint width {info['effective_prior_percent']:.4f}%.", job)
+    if "reason" in info:
+        print_progress(info["reason"], job)
+    if info["coefficients"]:
+        if args.isotropic_mag == "defocus":
+            print_progress(f"Fitted scale slope {info['coefficients'][0]:+.5g}% per µm of mean defocus.", job)
+        else:
+            print_progress("Detector coefficients in log percent " + ", ".join(
+                f"{label} {value:+.5g}" for label, value in zip(info["coefficient_names"], info["coefficients"])), job)
+    if job is not None:
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / "isotropic_magnification.json"
+            summary.write_text(json.dumps(info, indent=2, allow_nan=False), encoding="utf-8")
+            job.upload(summary.name, summary)
+            factors = summary.with_suffix(".npz")
+            np.savez(factors, uid=arrays["uid"].astype(np.uint64), magnification=m,
+                     log_percent=pct, held_out_corr_change=delta.astype(np.float32))
+            job.upload(factors.name, factors)
+        figure = plot_isotropic_mag(grid, scores, pct, gains, df, xy, info, args.seed,
+                                    arrays["location/micrograph_uid"], args.min_micrograph_particles)
+        try:
+            log_ctf_figure(job, figure)
+        finally:
+            figure.clear()
+    return m, report
+
+
 def apply_global_anisomag(args, model, arrays, micrographs, derived, stack_reader, job):
     """Estimate common optics, then express each incoming defocus tensor in the new frame."""
     import numpy as np
@@ -1382,6 +2604,13 @@ def anisomag_ctf_report(micrograph, rows, particles, arrays):
                 anisomag_astigmatism_rebase_p90_A=float(np.percentile(tensor_change, 90)))
 
 
+def _ctf_output_slots(args, fields):
+    if getattr(args, "isotropic_mag", "off") == "off":
+        return ["ctf"]
+    prefixes = {field.split("/", 1)[0] for field in fields}
+    return ["ctf", "blob", "alignments3D"] + (["alignments2D"] if "alignments2D" in prefixes else [])
+
+
 def refine_particles(args, particles, micrographs, directory, geometry, job=None, plot_figures=None):
     loader = ThreadPoolExecutor(max_workers=1) if str(args.device).startswith("cuda") else nullcontext()
     retry_loader = ParticleStackReader(directory) if args.retry_compact_outliers else nullcontext()
@@ -1453,13 +2682,16 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
     print_progress(summary, job)
     needed = {field for field in fields if field.startswith("ctf/")}
     needed.update(REQUIRED_PARTICLE_FIELDS)
+    use_scale = getattr(args, "isotropic_mag", "off") != "off"
+    if use_scale:
+        needed.update(fields.intersection(XY_FIELDS[:2]))
     if args.spatial_prior != "none":
         needed.update(fields.intersection((*XY_FIELDS, FILAMENT_FIELD, TRACK_FIELD)))
     sibling_fields = set(SUBPARTICLE_FIELDS)
     if use_siblings:
         needed.update(sibling_fields)
     arrays = {field: np.asarray(particles[field]) for field in needed}
-    derived = particles.filter_prefixes(["ctf"], copy=True)
+    derived = particles.filter_prefixes(_ctf_output_slots(args, fields), copy=True)
     if isotropic_angles is not None:
         angle = CTF_FIELDS[2]
         derived[angle][isotropic_angles] = 0.
@@ -1469,9 +2701,24 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
         apply_global_anisomag(args, model, arrays, micrographs, derived, stack_reader, job)
         original = {field: np.asarray(particles[field]) for field in CTF_FIELDS}
         rebase_report = {key: anisomag_ctf_report(key, rows, original, arrays) for key, rows in micrographs.items()}
-        if args.defocus == args.astigmatism == "fixed":
-            return derived, [dict(row, defocus_scope="fixed", astigmatism_scope="fixed")
-                             for row in rebase_report.values()]
+    if use_scale:
+        magnifications, scale_report = apply_isotropic_mag(args, model, arrays, micrographs, derived, stack_reader, job)
+        for key, row in scale_report.items():
+            rebase_report.setdefault(key, {}).update(row)
+
+    def finish(report):
+        if use_scale and job is not None:
+            if np.any(magnifications != 1.):
+                write_isotropic_stacks(particles, derived, magnifications, directory, job, device=args.device,
+                                       batch_size=args.batch_size, precision=args.isotropic_stack_precision,
+                                       stack_reader=stack_reader, padding=args.isotropic_padding, seed=args.seed)
+            else:
+                job.log("All fitted scales are one. Retained the original particle images and alignment shifts.")
+        return derived, report
+
+    if args.defocus == args.astigmatism == "fixed":
+        return finish([dict(row, defocus_scope="fixed", astigmatism_scope="fixed")
+                       for row in rebase_report.values()])
 
     check_running = _ctf_status_poll(job)
 
@@ -1836,7 +3083,7 @@ def _refine_particles(args, particles, micrographs, directory, geometry, *, job,
                 job.log(caption)
             finally:
                 figure.clear()
-    return derived, report
+    return finish(report)
 
 
 def cs_field(model, name, default=None):
@@ -2317,7 +3564,7 @@ def ctf_compute_settings(cs, args, job=None):
         try:
             import torch
             if torch.cuda.is_initialized():
-                raise RuntimeError("CUDA was initialized before CryoSPARC GPU selection. Launch refine_ctf.py "
+                raise RuntimeError(f"CUDA was initialized before CryoSPARC GPU selection. Launch {Path(__file__).name} "
                                    "in a fresh Python process to apply the GPU assignment.")
             selected = f"CryoSPARC GPU {index}, {gpu.name}, PCI {gpu.pci_bus_id} (nvidia-smi {gpu.index}, {gpu.uuid})"
             print_progress(f"Selected {selected}. PyTorch will use cuda:0.", job)
@@ -2417,6 +3664,8 @@ def select_refinement_rows(args, particles, job=None):
         raise ValueError("The requested sibling restraint requires sym_expand/src_uid and sym_expand/idx")
     if args.spatial_prior == "xy" and not set(XY_FIELDS) <= fields:
         raise ValueError("The XY spatial prior requires micrograph shape, pixel size and fractional X/Y positions")
+    if getattr(args, "isotropic_mag", "off") in ("position", "combined") and not set(XY_FIELDS[:2]) <= fields:
+        raise ValueError("Position-dependent magnification requires fractional X/Y pick coordinates")
     if args.spatial_prior == "filament" and (FILAMENT_FIELD not in fields or (
         TRACK_FIELD not in fields and not set(XY_FIELDS) <= fields
     )):
@@ -2456,6 +3705,11 @@ def execute_ctf_job(args, project, job):
     directory = args.project_dir
     job.log(f"Loading aligned particles from {args.particles} and reference half-maps from {args.volume}.")
     particles, micrographs = select_refinement_rows(args, job.load_input("input_particles"), job)
+    if getattr(args, "isotropic_mag", "off") != "off":
+        check_isotropic_storage(particles, directory, job, args.isotropic_stack_precision)
+        if args.isotropic_mag == "particle" and set(SUBPARTICLE_FIELDS) <= set(particles.fields()):
+            job.log("Particle scales are fitted separately for symmetry copies. To share one scale per source "
+                    "image, fit before expansion or select a micrograph model.")
     volume_job, volume_group, volume_slots = source_group(project, args.volume, *VOLUME_OUTPUT)
     geometry = volume_geometry(volume_job, volume_group, volume_slots, directory, not args.no_mask, args.mask_slot)
     exposure_source = plot_exposure_source(args, project)
@@ -2477,8 +3731,8 @@ def execute_ctf_job(args, project, job):
     job.save_output("particles", derived)
     if args.micrograph_plots:
         log_micrograph_overlays(args, job, particles, derived, micrographs, directory, report, exposure_source)
-    saved_ctf = _retry_ctf_read("reload saved CTF values", lambda: project.find_job(job.uid).load_output(
-        "particles", slots=["ctf"]))
+    saved_ctf = _retry_ctf_read("reload saved particle values", lambda: project.find_job(job.uid).load_output(
+        "particles", slots=_ctf_output_slots(args, derived.fields())))
     verify_publish(derived, saved_ctf, derived)
     return particles, derived
 
@@ -2532,7 +3786,10 @@ def run(args):
     if exposure_source is not None:
         args.micrographs = f"{exposure_source[0].uid}:{exposure_source[1]}"
 
-    job = project.create_external_job(workspace_uid=args.workspace, title=f"CTF refinement from {particle_job.uid}")
+    title = f"CTF refinement from {particle_job.uid}"
+    if args.isotropic_mag != "off":
+        title += f" · isotropic magnification ({args.isotropic_mag})"
+    job = project.create_external_job(workspace_uid=args.workspace, title=title)
     endpoint = f"{args.project}/{args.workspace}/{job.uid}"
     try:
         job.add_input(type="particle", name="input_particles", min=1, max=1,
@@ -2549,7 +3806,8 @@ def run(args):
             job.add_input(type="exposure", name="plot_micrographs", min=1, max=1,
                           slots=[{"name": "micrograph_blob", "dtype": slots["micrograph_blob"]}])
             job.connect("plot_micrographs", exposure_job.uid, group)
-        job.add_output(type="particle", name="particles", slots=["ctf"], passthrough="input_particles")
+        job.add_output(type="particle", name="particles", slots=_ctf_output_slots(args, particle_slots),
+                       passthrough="input_particles")
         launch_ctf_worker(args, project.uid, job.uid)
     except BaseException as exc:
         try:
@@ -7466,7 +8724,7 @@ def smooth_lowpass_filter(image: np.ndarray, pixel_size_A: float, resolution_A: 
         )
 
     filtered_fft = np.fft.rfftn(image) * response
-    filtered = np.fft.irfftn(filtered_fft, s=image.shape).real
+    filtered = np.fft.irfftn(filtered_fft, s=image.shape, axes=(0, 1)).real
     return np.asarray(filtered, dtype=np.float32)
 
 
@@ -7501,7 +8759,7 @@ def smooth_highpass_filter(image: np.ndarray, pixel_size_A: float, resolution_A:
         )
 
     filtered_fft = np.fft.rfftn(image) * response
-    filtered = np.fft.irfftn(filtered_fft, s=image.shape).real
+    filtered = np.fft.irfftn(filtered_fft, s=image.shape, axes=(0, 1)).real
     return np.asarray(filtered, dtype=np.float32)
 
 
